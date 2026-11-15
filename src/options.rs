@@ -1,3 +1,4 @@
+use chrono::{TimeZone, Utc};
 use clap::ValueEnum;
 use std::fmt;
 use std::path::PathBuf;
@@ -52,6 +53,16 @@ pub struct Options {
     pub strategy: Strategy,
     pub delay: Duration,
     pub excludes: Vec<String>,
+    /// 推送目标分支；为空沿用 upstream / 当前分支。
+    pub branch: Option<String>,
+    /// 推送目标远端；为空沿用 upstream，否则推 `origin`。
+    pub remote: Option<String>,
+    /// 提交信息模板；支持 `{repo}`/`{date}`/`{time}`/`{iso}`/`{timestamp}`。
+    pub commit_message: String,
+    /// 白名单正则；非空时只监听匹配的相对路径。
+    pub include_patterns: Vec<String>,
+    /// 黑名单正则；匹配的相对路径排除。
+    pub exclude_patterns: Vec<String>,
 }
 
 impl Options {
@@ -77,6 +88,28 @@ impl Options {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.path.to_string_lossy().into_owned())
+    }
+
+    /// 把提交信息模板渲染成最终字符串：填入仓库名与时间变量。
+    /// 变量：`{repo}` 目录名、`{date}` YYYY-MM-DD、`{time}` HH:MM:SS、
+    /// `{iso}` 完整时间戳、`{timestamp}` Unix 秒。`secs` 通常传 `state::now()`。
+    pub fn render_commit_message(&self, secs: u64) -> String {
+        let repo = self.name();
+        let dt = Utc.timestamp_opt(secs as i64, 0).single();
+        let (date, time, iso) = match dt {
+            Some(dt) => (
+                dt.format("%Y-%m-%d").to_string(),
+                dt.format("%H:%M:%S").to_string(),
+                dt.format("%Y-%m-%dT%H:%M:%S").to_string(),
+            ),
+            None => (String::new(), String::new(), String::new()),
+        };
+        self.commit_message
+            .replace("{repo}", &repo)
+            .replace("{date}", &date)
+            .replace("{time}", &time)
+            .replace("{iso}", &iso)
+            .replace("{timestamp}", &secs.to_string())
     }
 }
 
@@ -170,7 +203,32 @@ mod tests {
             strategy: Strategy::Immediate,
             delay: Duration::from_secs(600),
             excludes: vec![],
+            branch: None,
+            remote: None,
+            commit_message: COMMIT_MESSAGE.to_string(),
+            include_patterns: vec![],
+            exclude_patterns: vec![],
         };
         assert_eq!(opts.trigger_window(), QUIET_WINDOW);
+    }
+
+    #[test]
+    fn renders_commit_message_variables() {
+        let opts = Options {
+            path: PathBuf::from("D:/src/my-repo"),
+            strategy: Strategy::Delay,
+            delay: Duration::from_secs(600),
+            excludes: vec![],
+            branch: None,
+            remote: None,
+            commit_message: "auto: {repo} {date} {time} {iso} {timestamp}".to_string(),
+            include_patterns: vec![],
+            exclude_patterns: vec![],
+        };
+        // 1700000000 = 2023-11-14T22:13:20Z
+        let rendered = opts.render_commit_message(1_700_000_000);
+        assert!(rendered.starts_with("auto: my-repo 2023-11-14 22:13:20"), "{rendered}");
+        assert!(rendered.contains("2023-11-14T22:13:20"), "{rendered}");
+        assert!(rendered.ends_with("1700000000"), "{rendered}");
     }
 }

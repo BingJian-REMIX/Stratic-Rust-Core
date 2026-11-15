@@ -15,8 +15,13 @@ pub struct RepoWatcher {
 }
 
 impl RepoWatcher {
-    pub fn new(root: &Path, excluded: &[String]) -> Result<Self, String> {
-        let filter = PathFilter::new(root, excluded);
+    pub fn new(
+        root: &Path,
+        excluded: &[String],
+        include_patterns: &[String],
+        exclude_patterns: &[String],
+    ) -> Result<Self, String> {
+        let filter = PathFilter::new(root, excluded, include_patterns, exclude_patterns)?;
         let (tx, rx) = channel::<WatchEvent>();
 
         let mut watcher = RecommendedWatcher::new(

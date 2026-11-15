@@ -1,5 +1,5 @@
 use crate::git::GitClient;
-use crate::options::{Options, Strategy, COMMIT_MESSAGE, REMINDER_THROTTLE};
+use crate::options::{Options, Strategy, REMINDER_THROTTLE};
 use crate::state::{now, states, SharedState};
 use crate::watcher::{RepoWatcher, WatchEvent};
 use std::io;
@@ -198,7 +198,7 @@ impl Engine {
 
     fn sync(&self) {
         self.publish(states::SYNCING, 0);
-        self.log("sync started: git add . -> git commit -m \"Aether Auto-Sync\" -> git push");
+        self.log("sync started: git add . -> git commit -> git push");
 
         let (result, message) = self.execute_sync();
         self.shared.update_repo(self.slot, |repo| {
@@ -231,7 +231,10 @@ impl Engine {
             return ("failed".into(), format!("{}: {}", staged.cmd, staged.output()));
         }
 
-        let commit = match self.git.commit(COMMIT_MESSAGE) {
+        // 提交信息模板在每次同步时渲染：{date}/{time}/{timestamp} 取当前时刻，
+        // 这样同一份配置每次提交都带上真实时间。
+        let message = self.opts.render_commit_message(now());
+        let commit = match self.git.commit(&message) {
             Ok(result) => result,
             Err(error) => return ("failed".into(), error.to_string()),
         };
@@ -239,7 +242,10 @@ impl Engine {
             return ("failed".into(), format!("{}: {}", commit.cmd, commit.output()));
         }
 
-        let push = match self.git.push() {
+        let push = match self
+            .git
+            .push_to(self.opts.remote.as_deref(), self.opts.branch.as_deref())
+        {
             Ok(result) => result,
             Err(error) => return ("failed".into(), error.to_string()),
         };

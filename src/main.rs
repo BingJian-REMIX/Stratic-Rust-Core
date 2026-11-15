@@ -4,7 +4,8 @@ use aether::config::{self, RepoConfig};
 use aether::engine::{log_line, Engine};
 use aether::git::GitClient;
 use aether::options::{
-    format_duration, parse_duration, Options, Strategy, DEFAULT_DELAY, DEFAULT_EXCLUDES,
+    format_duration, parse_duration, COMMIT_MESSAGE, Options, Strategy, DEFAULT_DELAY,
+    DEFAULT_EXCLUDES,
 };
 use aether::resume::{self, ResumeStore};
 use aether::state::{
@@ -167,127 +168,203 @@ struct PlannedRepo {
 
 fn start(args: StartArgs) -> i32 {
     let home = default_home();
-    let (repos, config_path) = match plan_repositories(&args, &home) {
-        Ok(value) => value,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return 2;
-        }
-    };
-
-    let planned = match resolve_all(repos) {
-        Ok(value) => value,
-        Err(errors) => {
-            for error in errors {
-                eprintln!("error: {error}");
-            }
-            return 2;
-        }
-    };
-
-    let store = StateStore::from_default_home();
-    if let Some(existing) = store.load() {
-        if is_running(&existing) {
-            eprintln!(
-                "error: Aether is already running (PID {}) on {}.",
-                existing.pid, existing.repository
-            );
-            eprintln!("Stop that instance before starting a new one.");
-            return 3;
-        }
-    }
-
-    // 先建好所有 watcher 再登记状态：任何一步失败都不会留下「启动中」的假状态。
-    let mut watchers = Vec::with_capacity(planned.len());
-    for repo in &planned {
-        match RepoWatcher::new(&repo.root, &repo.opts.excludes) {
-            Ok(watcher) => watchers.push(watcher),
-            Err(error) => {
-                eprintln!("error: cannot watch {}: {error}", repo.root.display());
-                return 2;
-            }
-        }
-    }
-
-    let initial = State {
-        pid: std::process::id(),
-        process_name: "aether".to_string(),
-        started_at: now(),
-        heartbeat_at: now(),
-        config_path: config_path
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        repositories: planned
-            .iter()
-            .map(|repo| RepoState {
-                path: repo.root.to_string_lossy().into_owned(),
-                name: repo.opts.name(),
-                strategy: repo.opts.strategy.as_str().to_string(),
-                delay: format_duration(repo.opts.delay),
-                excluded: repo.opts.excludes.clone(),
-                state: states::STARTING.to_string(),
-                ..Default::default()
-            })
-            .collect(),
-        ..Default::default()
-    };
-    let shared = SharedState::new(initial, store);
-    log_line(
-        "aether",
-        &format!("state file: {}", shared.store_path().display()),
-    );
-
-    match &config_path {
-        Some(path) => log_line(
-            "aether",
-            &format!("config {} ({} repositories)", path.display(), planned.len()),
-        ),
-        None => log_line(
-            "aether",
-            &format!(
-                "config none: CLI single-repo mode; create {} for multi-repo",
-                home.join("config.yml").display()
-            ),
-        ),
-    }
-
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_for_signal = Arc::clone(&stop);
-    if let Err(error) = ctrlc::set_handler(move || stop_for_signal.store(true, Ordering::Relaxed)) {
+    // Ctrl+C 只置 shutdown：它跨轮次存活，触发本轮 stop 但不触发 reload，
+    // 于是主循环 join 完 worker 后直接退出。
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let shutdown_signal = Arc::clone(&shutdown);
+    if let Err(error) = ctrlc::set_handler(move || shutdown_signal.store(true, Ordering::Relaxed)) {
         eprintln!("warning: could not install Ctrl+C handler: {error}");
     }
 
-    let mut workers = Vec::with_capacity(planned.len());
-    for (slot, (repo, watcher)) in planned.into_iter().zip(watchers).enumerate() {
-        let engine = Engine::new(repo.opts, repo.git, watcher, Arc::clone(&shared), slot);
-        let worker_stop = Arc::clone(&stop);
-        workers.push(thread::spawn(move || {
-            let result = engine.run(Arc::clone(&worker_stop));
-            // 任一仓库的引擎挂了就整体退出：一个进程对应一个生命周期，
-            // 只剩部分仓库在同步的状态更难排查。
-            if result.is_err() {
-                worker_stop.store(true, Ordering::Relaxed);
+    // 一个进程对应一个生命周期，但配置文件变化时在循环内重建 watcher / engine，
+    // 不新起进程。is_running 自检只在首轮做，避免把「重载的自己」误判为第二个实例。
+    let mut first_round = true;
+    loop {
+        let (repos, config_path) = match plan_repositories(&args, &home) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("error: {error}");
+                return 2;
             }
-            result
-        }));
-    }
+        };
+        // --path 是显式单目录模式，优先级最高，既不读配置也不参与热重载。
+        let hot_reload = config_path.is_some() && args.path.is_none();
 
-    let mut code = 0;
-    for worker in workers {
-        match worker.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => {
-                eprintln!("error: engine stopped: {error}");
-                code = 1;
+        let planned = match resolve_all(repos) {
+            Ok(value) => value,
+            Err(errors) => {
+                for error in errors {
+                    eprintln!("error: {error}");
+                }
+                return 2;
             }
-            Err(_) => {
-                eprintln!("error: engine worker panicked");
-                code = 1;
+        };
+
+        if first_round {
+            if let Some(existing) = StateStore::from_default_home().load() {
+                if is_running(&existing) {
+                    eprintln!(
+                        "error: Aether is already running (PID {}) on {}.",
+                        existing.pid, existing.repository
+                    );
+                    eprintln!("Stop that instance before starting a new one.");
+                    return 3;
+                }
+            }
+            first_round = false;
+        }
+
+        // 先建好所有 watcher 再登记状态：任何一步失败都不会留下「启动中」的假状态。
+        let mut watchers = Vec::with_capacity(planned.len());
+        let mut setup_failed = false;
+        for repo in &planned {
+            match RepoWatcher::new(
+                &repo.root,
+                &repo.opts.excludes,
+                &repo.opts.include_patterns,
+                &repo.opts.exclude_patterns,
+            ) {
+                Ok(watcher) => watchers.push(watcher),
+                Err(error) => {
+                    eprintln!("error: cannot watch {}: {error}", repo.root.display());
+                    setup_failed = true;
+                    break;
+                }
             }
         }
+        if setup_failed {
+            return 2;
+        }
+
+        let initial = State {
+            pid: std::process::id(),
+            process_name: "aether".to_string(),
+            started_at: now(),
+            heartbeat_at: now(),
+            config_path: config_path
+                .as_ref()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            repositories: planned
+                .iter()
+                .map(|repo| RepoState {
+                    path: repo.root.to_string_lossy().into_owned(),
+                    name: repo.opts.name(),
+                    strategy: repo.opts.strategy.as_str().to_string(),
+                    delay: format_duration(repo.opts.delay),
+                    excluded: repo.opts.excludes.clone(),
+                    state: states::STARTING.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let shared = SharedState::new(initial, StateStore::from_default_home());
+        log_line(
+            "aether",
+            &format!("state file: {}", shared.store_path().display()),
+        );
+
+        match &config_path {
+            Some(path) => log_line(
+                "aether",
+                &format!("config {} ({} repositories)", path.display(), planned.len()),
+            ),
+            None => log_line(
+                "aether",
+                &format!(
+                    "config none: CLI single-repo mode; create {} for multi-repo",
+                    home.join("config.yml").display()
+                ),
+            ),
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let reload = Arc::new(AtomicBool::new(false));
+        // 只有配置文件模式才轮询配置内容变化；每轮一个 watchdog，退出时 join 掉。
+        let watchdog = if hot_reload {
+            Some(spin_config_watchdog(
+                config_path.clone().unwrap_or_default(),
+                Arc::clone(&shutdown),
+                Arc::clone(&stop),
+                Arc::clone(&reload),
+            ))
+        } else {
+            None
+        };
+
+        let mut workers = Vec::with_capacity(planned.len());
+        for (slot, (repo, watcher)) in planned.into_iter().zip(watchers).enumerate() {
+            let engine = Engine::new(repo.opts, repo.git, watcher, Arc::clone(&shared), slot);
+            let worker_stop = Arc::clone(&stop);
+            workers.push(thread::spawn(move || {
+                let result = engine.run(Arc::clone(&worker_stop));
+                // 任一仓库的引擎挂了就整体退出：一个进程对应一个生命周期，
+                // 只剩部分仓库在同步的状态更难排查。
+                if result.is_err() {
+                    worker_stop.store(true, Ordering::Relaxed);
+                }
+                result
+            }));
+        }
+
+        let mut code = 0;
+        for worker in workers {
+            match worker.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => {
+                    eprintln!("error: engine stopped: {error}");
+                    code = 1;
+                }
+                Err(_) => {
+                    eprintln!("error: engine worker panicked");
+                    code = 1;
+                }
+            }
+        }
+        if let Some(guard) = watchdog {
+            let _ = guard.join();
+        }
+
+        // Ctrl+C 优先于 reload 退出；仅在配置确实变化且未收到关停信号时重建。
+        if reload.load(Ordering::Relaxed) && !shutdown.load(Ordering::Relaxed) {
+            log_line("aether", "configuration changed; reloading repositories");
+            continue;
+        }
+        return code;
     }
-    code
+}
+
+/// 轮询配置文件的完整内容（而非 mtime：编辑器原子保存时 mtime 会变但内容未必变）。
+/// 内容变化 → 同时置 stop（结束本轮 worker）与 reload（主循环重建）；
+/// shutdown 置位 → 只置 stop，主循环 join 后因 reload=false 退出。
+fn spin_config_watchdog(
+    path: PathBuf,
+    shutdown: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    reload: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let baseline = std::fs::read_to_string(&path).ok();
+        loop {
+            if shutdown.load(Ordering::Relaxed) {
+                stop.store(true, Ordering::Relaxed);
+                break;
+            }
+            thread::sleep(Duration::from_millis(500));
+            if shutdown.load(Ordering::Relaxed) {
+                stop.store(true, Ordering::Relaxed);
+                break;
+            }
+            let current = std::fs::read_to_string(&path).ok();
+            if current != baseline {
+                log_line("aether", &format!("config {} changed", path.display()));
+                reload.store(true, Ordering::Relaxed);
+                stop.store(true, Ordering::Relaxed);
+                break;
+            }
+        }
+    })
 }
 
 /// 决定这次盯哪些仓库：`--path` > `--config` / 探测到的配置文件 > CLI 单目录 `.`。
@@ -323,6 +400,12 @@ fn cli_repo(args: &StartArgs, path: PathBuf) -> Result<RepoConfig, String> {
             .iter()
             .map(|name| (*name).to_string())
             .collect(),
+        // CLI 回退模式没有这些概念，保持中性值：沿用 upstream、默认提交信息、不过滤。
+        branch: None,
+        remote: None,
+        commit_message: COMMIT_MESSAGE.to_string(),
+        include_patterns: vec![],
+        exclude_patterns: vec![],
     })
 }
 
@@ -382,6 +465,11 @@ fn resolve_repo(repo: RepoConfig) -> Result<PlannedRepo, String> {
             strategy: repo.strategy,
             delay: repo.delay,
             excludes: repo.excludes,
+            branch: repo.branch,
+            remote: repo.remote,
+            commit_message: repo.commit_message,
+            include_patterns: repo.include_patterns,
+            exclude_patterns: repo.exclude_patterns,
         },
         git: GitClient::new(&root),
         root,

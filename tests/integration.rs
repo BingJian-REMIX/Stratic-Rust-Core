@@ -91,7 +91,7 @@ fn start_engine(
     delay: Duration,
 ) -> (Arc<SharedState>, Arc<AtomicBool>, JoinHandle<()>) {
     let excludes: Vec<String> = DEFAULT_EXCLUDES.iter().map(|s| s.to_string()).collect();
-    let watcher = RepoWatcher::new(&fixture.work, &excludes).unwrap();
+    let watcher = RepoWatcher::new(&fixture.work, &excludes, &[], &[]).unwrap();
     // Give the OS watch a moment to become active before writing files.
     thread::sleep(Duration::from_millis(250));
 
@@ -114,6 +114,11 @@ fn start_engine(
         strategy,
         delay,
         excludes,
+        branch: None,
+        remote: None,
+        commit_message: COMMIT_MESSAGE.to_string(),
+        include_patterns: vec![],
+        exclude_patterns: vec![],
     };
     let engine = Engine::new(opts, fixture.git(), watcher, Arc::clone(&shared), 0);
     let stop_for_thread = Arc::clone(&stop);

@@ -15,6 +15,12 @@ serde_json = "1"
 # serde_yaml_ng 是已弃用的 serde_yaml 的维护分支，API 相同。
 serde_yaml_ng = "0.10"
 toml = "0.8"
+# 配置文件里的 include_patterns / exclude_patterns 用标准正则语法匹配相对路径。
+regex = "1"
+# 提交信息模板的 {date}/{time}/{iso} 时间插值（基于传入的 Unix 秒）。
+# 只需要 timestamp_opt + format，禁用默认 clock feature 以免在 windows-gnu
+# 下拉入 iana-time-zone → dlltool.exe（本机工具链缺失）。
+chrono = { version = "0.4", default-features = false, features = ["std", "alloc"] }
 # Blocking HTTP only: no async runtime leaks into the CLI or the sync engine.
 # `native-tls` maps to SChannel on Windows / OpenSSL elsewhere; it avoids the
 # extra C build step that rustls' default backend would need on windows-gnu.
