@@ -1,20 +1,22 @@
 use aether::alist;
 use aether::backup::{self, BackupOptions, ConflictPolicy, Outcome};
-use aether::engine::Engine;
+use aether::config::{self, RepoConfig};
+use aether::engine::{log_line, Engine};
 use aether::git::GitClient;
 use aether::options::{
     format_duration, parse_duration, Options, Strategy, DEFAULT_DELAY, DEFAULT_EXCLUDES,
 };
 use aether::resume::{self, ResumeStore};
 use aether::state::{
-    ago, default_home, is_running, now, remaining, states, SharedState, State, StateStore,
+    ago, default_home, is_running, now, remaining, states, RepoState, SharedState, State, StateStore,
 };
 use aether::ui;
 use aether::watcher::RepoWatcher;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
+use std::collections::HashMap;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -30,6 +32,10 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Start watching the repository (foreground; Ctrl+C to stop)
+    ///
+    /// 没有配置文件时是单目录模式，参数和以前一样；一旦检测到
+    /// `~/.aether/config.yml`（或 .yaml / .toml），就以文件里的仓库列表为准，
+    /// 每个仓库独立使用自己的策略与延时。
     Start {
         /// immediate | delay | never
         #[arg(long, value_enum, default_value = "delay")]
@@ -37,9 +43,12 @@ enum Command {
         /// Countdown length for `delay`, e.g. 10m, 30s, 2h, 500ms
         #[arg(long, default_value = DEFAULT_DELAY)]
         delay: String,
-        /// Repository path (defaults to current directory)
-        #[arg(long, default_value = ".")]
-        path: PathBuf,
+        /// Repository path; passing it explicitly disables the config file
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Config file to load; defaults to the first of ~/.aether/config.{yml,yaml,toml}
+        #[arg(long, value_name = "FILE")]
+        config: Option<PathBuf>,
     },
     /// Show the current watcher status
     Status {
@@ -101,7 +110,13 @@ fn run() -> i32 {
             strategy,
             delay,
             path,
-        } => start(strategy, delay, path),
+            config,
+        } => start(StartArgs {
+            strategy,
+            delay,
+            path,
+            config,
+        }),
         Command::Status {
             json,
             watch,
@@ -136,36 +151,39 @@ fn run() -> i32 {
     }
 }
 
-fn start(strategy: Strategy, delay_text: String, path: PathBuf) -> i32 {
-    let delay = match parse_duration(&delay_text) {
+struct StartArgs {
+    strategy: Strategy,
+    delay: String,
+    path: Option<PathBuf>,
+    config: Option<PathBuf>,
+}
+
+/// 一个仓库在启动前的最终形态：配置 + 解析出的仓库根 + git 客户端。
+struct PlannedRepo {
+    opts: Options,
+    root: PathBuf,
+    git: GitClient,
+}
+
+fn start(args: StartArgs) -> i32 {
+    let home = default_home();
+    let (repos, config_path) = match plan_repositories(&args, &home) {
         Ok(value) => value,
         Err(error) => {
             eprintln!("error: {error}");
             return 2;
         }
     };
-    if !path.exists() {
-        eprintln!("error: path does not exist: {}", path.display());
-        return 2;
-    }
 
-    // Ask git for the real repository root, so running from a subdirectory still
-    // watches the whole worktree. Avoid canonicalize(): on Windows it yields a
-    // \\?\ verbatim path that git and notify handle inconsistently.
-    let root_result = match GitClient::new(&path).repo_root() {
-        Ok(result) => result,
-        Err(error) => {
-            eprintln!("error: cannot run git: {error}");
+    let planned = match resolve_all(repos) {
+        Ok(value) => value,
+        Err(errors) => {
+            for error in errors {
+                eprintln!("error: {error}");
+            }
             return 2;
         }
     };
-    if !root_result.ok() {
-        eprintln!("error: not a git repository: {}", path.display());
-        eprintln!("{}", root_result.output());
-        return 2;
-    }
-    let root = PathBuf::from(root_result.stdout.trim());
-    let git = GitClient::new(&root);
 
     let store = StateStore::from_default_home();
     if let Some(existing) = store.load() {
@@ -179,21 +197,16 @@ fn start(strategy: Strategy, delay_text: String, path: PathBuf) -> i32 {
         }
     }
 
-    let excludes: Vec<String> = DEFAULT_EXCLUDES.iter().map(|s| s.to_string()).collect();
-    let watcher = match RepoWatcher::new(&root, &excludes) {
-        Ok(value) => value,
-        Err(error) => {
-            eprintln!("error: cannot start file watcher: {error}");
-            return 2;
+    // 先建好所有 watcher 再登记状态：任何一步失败都不会留下「启动中」的假状态。
+    let mut watchers = Vec::with_capacity(planned.len());
+    for repo in &planned {
+        match RepoWatcher::new(&repo.root, &repo.opts.excludes) {
+            Ok(watcher) => watchers.push(watcher),
+            Err(error) => {
+                eprintln!("error: cannot watch {}: {error}", repo.root.display());
+                return 2;
+            }
         }
-    };
-
-    match git.remotes() {
-        Ok(result) if !result.stdout.trim().is_empty() => {
-            let first = result.stdout.lines().next().unwrap_or_default().trim();
-            println!("[aether] remote: {first}");
-        }
-        _ => println!("[aether] warning: no git remote; commits will be local, push will be reported as failed"),
     }
 
     let initial = State {
@@ -201,36 +214,187 @@ fn start(strategy: Strategy, delay_text: String, path: PathBuf) -> i32 {
         process_name: "aether".to_string(),
         started_at: now(),
         heartbeat_at: now(),
-        repository: root.to_string_lossy().into_owned(),
-        strategy: strategy.as_str().to_string(),
-        delay: format_duration(delay),
-        excluded: excludes.clone(),
-        state: states::STARTING.to_string(),
+        config_path: config_path
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        repositories: planned
+            .iter()
+            .map(|repo| RepoState {
+                path: repo.root.to_string_lossy().into_owned(),
+                name: repo.opts.name(),
+                strategy: repo.opts.strategy.as_str().to_string(),
+                delay: format_duration(repo.opts.delay),
+                excluded: repo.opts.excludes.clone(),
+                state: states::STARTING.to_string(),
+                ..Default::default()
+            })
+            .collect(),
         ..Default::default()
     };
     let shared = SharedState::new(initial, store);
+    log_line(
+        "aether",
+        &format!("state file: {}", shared.store_path().display()),
+    );
+
+    match &config_path {
+        Some(path) => log_line(
+            "aether",
+            &format!("config {} ({} repositories)", path.display(), planned.len()),
+        ),
+        None => log_line(
+            "aether",
+            &format!(
+                "config none: CLI single-repo mode; create {} for multi-repo",
+                home.join("config.yml").display()
+            ),
+        ),
+    }
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_for_signal = Arc::clone(&stop);
-    if let Err(error) =
-        ctrlc::set_handler(move || stop_for_signal.store(true, Ordering::Relaxed))
-    {
+    if let Err(error) = ctrlc::set_handler(move || stop_for_signal.store(true, Ordering::Relaxed)) {
         eprintln!("warning: could not install Ctrl+C handler: {error}");
     }
 
-    let opts = Options {
-        path: root,
-        strategy,
-        delay,
-        excludes,
-    };
-    let engine = Engine::new(opts, git, watcher, shared);
-    match engine.run(stop) {
-        Ok(()) => 0,
-        Err(error) => {
-            eprintln!("error: engine stopped: {error}");
-            1
+    let mut workers = Vec::with_capacity(planned.len());
+    for (slot, (repo, watcher)) in planned.into_iter().zip(watchers).enumerate() {
+        let engine = Engine::new(repo.opts, repo.git, watcher, Arc::clone(&shared), slot);
+        let worker_stop = Arc::clone(&stop);
+        workers.push(thread::spawn(move || {
+            let result = engine.run(Arc::clone(&worker_stop));
+            // 任一仓库的引擎挂了就整体退出：一个进程对应一个生命周期，
+            // 只剩部分仓库在同步的状态更难排查。
+            if result.is_err() {
+                worker_stop.store(true, Ordering::Relaxed);
+            }
+            result
+        }));
+    }
+
+    let mut code = 0;
+    for worker in workers {
+        match worker.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                eprintln!("error: engine stopped: {error}");
+                code = 1;
+            }
+            Err(_) => {
+                eprintln!("error: engine worker panicked");
+                code = 1;
+            }
         }
+    }
+    code
+}
+
+/// 决定这次盯哪些仓库：`--path` > `--config` / 探测到的配置文件 > CLI 单目录 `.`。
+fn plan_repositories(
+    args: &StartArgs,
+    home: &Path,
+) -> Result<(Vec<RepoConfig>, Option<PathBuf>), String> {
+    let found = config::locate(args.config.as_deref(), home)?;
+    if let Some(path) = &args.path {
+        if let Some(ignored) = &found {
+            log_line(
+                "aether",
+                &format!("--path overrides config {}", ignored.display()),
+            );
+        }
+        return Ok((vec![cli_repo(args, path.clone())?], None));
+    }
+    match found {
+        Some(path) => {
+            let config = config::load(&path)?;
+            Ok((config.repos, Some(config.source)))
+        }
+        None => Ok((vec![cli_repo(args, PathBuf::from("."))?], None)),
+    }
+}
+
+fn cli_repo(args: &StartArgs, path: PathBuf) -> Result<RepoConfig, String> {
+    Ok(RepoConfig {
+        path,
+        strategy: args.strategy,
+        delay: parse_duration(&args.delay)?,
+        excludes: DEFAULT_EXCLUDES
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect(),
+    })
+}
+
+/// 逐个解析仓库根并去重；把所有错误一次性报出来，省得改一个错重跑一次。
+fn resolve_all(repos: Vec<RepoConfig>) -> Result<Vec<PlannedRepo>, Vec<String>> {
+    let mut planned = Vec::with_capacity(repos.len());
+    let mut errors = Vec::new();
+    let mut seen: HashMap<String, String> = HashMap::new();
+
+    for repo in repos {
+        let configured = repo.path.display().to_string();
+        match resolve_repo(repo) {
+            Ok(item) => {
+                let key = repo_key(&item.root);
+                if let Some(previous) = seen.get(&key) {
+                    errors.push(format!(
+                        "duplicate repository: {configured} and {previous} both resolve to {}",
+                        item.root.display()
+                    ));
+                    continue;
+                }
+                seen.insert(key, configured);
+                planned.push(item);
+            }
+            Err(error) => errors.push(error),
+        }
+    }
+    if errors.is_empty() {
+        Ok(planned)
+    } else {
+        Err(errors)
+    }
+}
+
+fn resolve_repo(repo: RepoConfig) -> Result<PlannedRepo, String> {
+    let path = repo.path;
+    if !path.exists() {
+        return Err(format!("path does not exist: {}", path.display()));
+    }
+    // Ask git for the real repository root, so running from a subdirectory still
+    // watches the whole worktree. Avoid canonicalize(): on Windows it yields a
+    // \\?\ verbatim path that git and notify handle inconsistently.
+    let root = GitClient::new(&path)
+        .repo_root()
+        .map_err(|error| format!("{}: cannot run git: {error}", path.display()))?;
+    if !root.ok() {
+        return Err(format!(
+            "not a git repository: {}\n{}",
+            path.display(),
+            root.output()
+        ));
+    }
+    let root = PathBuf::from(root.stdout.trim());
+    Ok(PlannedRepo {
+        opts: Options {
+            path: root.clone(),
+            strategy: repo.strategy,
+            delay: repo.delay,
+            excludes: repo.excludes,
+        },
+        git: GitClient::new(&root),
+        root,
+    })
+}
+
+/// 去重键：Windows 下大小写不敏感，斜杠统一后再比较。
+fn repo_key(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text
     }
 }
 
@@ -484,31 +648,71 @@ fn render_status(state: &State, running: bool, state_path: &std::path::Path) -> 
     out.push_str(&format!("  PID          {} ({})\n", state.pid, state.process_name));
     out.push_str(&format!("  Started      {}\n", ago(state.started_at)));
     out.push_str(&format!("  Heartbeat    {}\n", ago(state.heartbeat_at)));
-    out.push_str(&format!("  Repository   {}\n", state.repository));
-    let strategy = if state.strategy == "delay" {
-        format!("delay ({})", state.delay)
+    if state.repositories.len() > 1 {
+        // 多仓：每个仓库一段，顶层聚合值（mixed / N 个仓库）单独看没有意义。
+        out.push_str(&format!("  Repositories {}\n", state.repositories.len()));
+        for (index, repo) in state.repositories.iter().enumerate() {
+            let strategy = if repo.strategy == "delay" {
+                format!("delay ({})", repo.delay)
+            } else {
+                repo.strategy.clone()
+            };
+            out.push_str(&format!(
+                "  -- {}/{}  {}  [{}]\n",
+                index + 1,
+                state.repositories.len(),
+                repo.name,
+                strategy
+            ));
+            out.push_str(&format!("     {}\n", repo.path));
+            let mut bits = vec![repo.state.clone()];
+            if repo.next_sync_at != 0 {
+                bits.push(format!("next in {}", remaining(repo.next_sync_at)));
+            }
+            bits.push(format!(
+                "{} pending, {} event(s)",
+                repo.pending_changes, repo.events_seen
+            ));
+            if repo.last_sync_at != 0 {
+                bits.push(format!(
+                    "last {} {} ({})",
+                    repo.last_sync_result.to_uppercase(),
+                    ago(repo.last_sync_at),
+                    repo.last_sync_message
+                ));
+            }
+            out.push_str(&format!("     {}\n", bits.join(" · ")));
+        }
     } else {
-        state.strategy.clone()
-    };
-    out.push_str(&format!("  Strategy     {strategy}\n"));
-    out.push_str(&format!("  Excluded     {}\n", state.excluded.join(", ")));
-    out.push_str(&format!("  State        {}\n", state.state));
-    out.push_str(&format!(
-        "  Events       {} change(s), last {}\n",
-        state.events_seen,
-        ago(state.last_change_at)
-    ));
-    out.push_str(&format!("  Pending      {} file(s)\n", state.pending_changes));
-    if state.next_sync_at != 0 {
-        out.push_str(&format!("  Next sync    in {}\n", remaining(state.next_sync_at)));
-    }
-    if state.last_sync_at != 0 {
+        out.push_str(&format!("  Repository   {}\n", state.repository));
+        let strategy = if state.strategy == "delay" {
+            format!("delay ({})", state.delay)
+        } else {
+            state.strategy.clone()
+        };
+        out.push_str(&format!("  Strategy     {strategy}\n"));
+        out.push_str(&format!("  Excluded     {}\n", state.excluded.join(", ")));
+        out.push_str(&format!("  State        {}\n", state.state));
         out.push_str(&format!(
-            "  Last sync    {}  {}  {}\n",
-            ago(state.last_sync_at),
-            state.last_sync_result.to_uppercase(),
-            state.last_sync_message
+            "  Events       {} change(s), last {}\n",
+            state.events_seen,
+            ago(state.last_change_at)
         ));
+        out.push_str(&format!("  Pending      {} file(s)\n", state.pending_changes));
+        if state.next_sync_at != 0 {
+            out.push_str(&format!("  Next sync    in {}\n", remaining(state.next_sync_at)));
+        }
+        if state.last_sync_at != 0 {
+            out.push_str(&format!(
+                "  Last sync    {}  {}  {}\n",
+                ago(state.last_sync_at),
+                state.last_sync_result.to_uppercase(),
+                state.last_sync_message
+            ));
+        }
+    }
+    if !state.config_path.is_empty() {
+        out.push_str(&format!("  Config       {}\n", state.config_path));
     }
     out.push_str(&format!("  State file   {}\n", state_path.display()));
     out

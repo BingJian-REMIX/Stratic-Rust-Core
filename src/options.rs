@@ -28,6 +28,16 @@ impl Strategy {
             Strategy::Never => "never",
         }
     }
+
+    /// 配置文件里的写法。大小写不敏感，和 CLI 的 `--strategy` 取值一致。
+    pub fn parse(text: &str) -> Option<Self> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "immediate" => Some(Strategy::Immediate),
+            "delay" => Some(Strategy::Delay),
+            "never" => Some(Strategy::Never),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Strategy {
@@ -59,6 +69,14 @@ impl Options {
             Strategy::Delay => format!("delay ({})", format_duration(self.delay)),
             Strategy::Never => "never".to_string(),
         }
+    }
+
+    /// 日志前缀与看板用的短名：仓库目录名；取不到就退回完整路径。
+    pub fn name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.to_string_lossy().into_owned())
     }
 }
 

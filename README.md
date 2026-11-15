@@ -5,6 +5,7 @@
 - 监听库：`notify`（Windows ReadDirectoryChangesW / Linux inotify / macOS FSEvents）
 - Git 层：`git` CLI 封装
 - Alist 备份：`reqwest::blocking` + `serde_json` + `urlencoding`
+- 配置解析：`serde_yaml_ng`（YAML）+ `toml`，两种格式共用同一份 serde 结构
 - 语言：Rust 2021；CLI / 同步引擎不暴露异步生命周期（HTTP 用阻塞式 API），无 unsafe
 - 仓库根：本目录（`Aether-Rust/`），crate 直接位于根下
 
@@ -62,7 +63,7 @@ export PATH="$PWD/target/release:$PATH"
 ## 命令
 
 ```
-aether start [--strategy immediate|delay|never] [--delay <duration>] [--path <dir>]
+aether start [--strategy immediate|delay|never] [--delay <duration>] [--path <dir>] [--config <file>]
 aether status [--json] [--watch [--interval <duration>]]
 aether ui [--port <port>] [--open]
 aether backup --local <file|dir> --remote <dir> [--on-conflict skip|overwrite|rename] [--resume] [--reset-resume] [--json] [--url <url>] [--token <token>]
@@ -70,7 +71,7 @@ aether backup --local <file|dir> --remote <dir> [--on-conflict skip|overwrite|re
 
 | 命令 | 说明 |
 | --- | --- |
-| `aether start` | 前台监听，Ctrl+C 优雅退出；自动定位 `git rev-parse --show-toplevel` 作为监听根 |
+| `aether start` | 前台监听，Ctrl+C 优雅退出；自动定位 `git rev-parse --show-toplevel` 作为监听根。有 `~/.aether/config.yml` 时按配置文件盯多个仓库（见「多仓库配置」），`--path` 显式指定则回到单目录模式 |
 | `aether status` | 查看监听状态；进程存活返回 0，未运行返回 1 |
 | `aether status --json` | 输出完整状态 JSON，便于脚本集成 |
 | `aether status --watch` | 终端原地刷新（默认 1s，`--interval 500ms` 可调），Ctrl+C 退出 |
@@ -78,6 +79,56 @@ aether backup --local <file|dir> --remote <dir> [--on-conflict skip|overwrite|re
 | `aether backup` | 阻塞式上传文件或整个目录树到 Alist，默认跳过云端冲突，`--resume` 支持断点续跑（详见下方章节），不依赖监听进程 |
 
 `--delay` 支持 `10m`、`30s`、`2h`、`500ms`、`1d`；纯数字按分钟。默认 `10m`。
+
+## 多仓库配置
+
+`aether start` 默认只盯一个目录。写配置文件就能同时盯多个仓库，并且**每个仓库用自己的策略与延时**：
+
+`~/.aether/config.yml`（也认 `config.yaml` / `config.toml`，仓库根下的 `config.example.yml` 可直接复制过去改）：
+
+```yaml
+repositories:
+  - path: D:/src/aether                   # 绝对路径 / ~/code/xxx / 相对本文件所在目录
+    strategy: delay                       # immediate | delay | never，默认 delay
+    delay_time: 10m                       # 只对 delay 有意义，默认 10m
+    exclude_dirs: [target, node_modules]  # 默认 .git / bin / obj
+  - path: D:/src/blog
+    strategy: immediate
+  - path: ~/notes
+    strategy: never
+```
+
+TOML 是同一份结构：
+
+```toml
+[[repositories]]
+path = "D:/src/aether"
+strategy = "delay"
+delay_time = "30s"
+exclude_dirs = ["target", "node_modules"]
+
+[[repositories]]
+path = "~/notes"
+strategy = "never"
+```
+
+| 规则 | 说明 |
+| --- | --- |
+| 优先级 | `--path` > `--config <file>` / 自动探测 `~/.aether/config.{yml,yaml,toml}` > CLI 单目录 `.` |
+| 探测顺序 | `config.yml` → `config.yaml` → `config.toml`，同时存在取靠前的；显式 `--config` 指向不存在的文件直接报错（退出码 2） |
+| 省略字段 | `strategy` = delay、`delay_time` = 10m、`exclude_dirs` = `.git bin obj` |
+| `path` 解析 | `~` 展开到用户目录；相对路径以**配置文件所在目录**为基准（不是进程 cwd），再由 `git rev-parse` 解析出真正的仓库根 |
+| `.git` | 始终排除，写不写都一样（否则提交本身会触发下一轮同步） |
+| 字段拼错 | 直接报错并列出合法字段名，`exclude_dir` 少个 s 不会被静默忽略 |
+| 重复仓库 | 两条记录解析到同一个仓库根时启动失败，避免两个引擎抢同一个仓库 |
+| 校验时机 | 先把所有仓库校验完（路径存在 / 是 git 仓库）再起线程，任一失败整体退出码 2，不会留下半个引擎 |
+
+运行时的行为：
+
+- 每个仓库一个线程 + 独立 watcher + 独立倒计时：`immediate` 的仓库不会等 `delay` 的仓库。
+- 日志每行带仓库目录名前缀：`[17:23:41Z] [blog] sync OK: ...`。
+- 状态文件里 `repositories` 是数组，顶层字段是它的聚合视图：单仓时与原来逐字段相等，多仓时 `repository` = `"3 个仓库"`、`strategy` = `mixed`、`nextSyncAt` 取最近的一个、`pendingChanges` 求和。
+- 任一仓库的引擎出错即整体退出（一个进程一个生命周期），不留「只有部分仓库在同步」的半死状态。
 
 ## 三种策略
 
@@ -101,7 +152,7 @@ aether status
 
 ## 排除规则
 
-监听时排除路径中任意层级的 `.git`、`bin`、`obj` 目录。排除 `.git` 是关键：git 自身提交/推送会大量写 `.git`，不过滤会造成无限自我触发循环。
+监听时排除路径中任意层级的 `.git`、`bin`、`obj` 目录（多仓库时每个仓库可用自己的 `exclude_dirs`，`.git` 始终排除）。排除 `.git` 是关键：git 自身提交/推送会大量写 `.git`，不过滤会造成无限自我触发循环。
 
 > 排除**只影响触发**，`git add .` 仍按仓库 `.gitignore` 执行。若不希望 `bin/`、`obj/` 被提交，请在仓库 `.gitignore` 中加入它们。
 
@@ -112,6 +163,7 @@ aether status
 - 引擎每 5s 写一次心跳；`status` 判定 `state != stopped` 且心跳在 15s 内即视为运行中。进程被强杀后最多 15s 自动显示未运行，无需平台相关的进程查询 API。
 - 状态写入采用临时文件 + 原子替换，`status` 不会读到半截 JSON。
 - 倒计时显示基于状态中的 `nextSyncAt`（Unix 秒），无需引擎持续刷新。
+- `repositories` 是仓库数组（`path` / `name` / `strategy` / `delay` / `excluded` / `state` / `nextSyncAt` / `lastSync*` / `pendingChanges`），顶层同名字段是它的聚合视图；0.4.0 之前写出的没有该字段的状态文件仍能读，按单仓解释。
 
 另有一个 `~/.aether/last-backup.json`，由 `aether backup` 结束时原子写入：本地路径、远端目录、上传 / 跳过 / 失败 / 命中续传数、总字节、耗时、完成时间。**单独一个文件而不是塞进 `state.json`**——备份是独立命令，可能和 `start` 的引擎进程同时存在，写同一份状态会互相覆盖（引擎每 5s 心跳写一次）。文件缺失或损坏只当作「没有备份记录」，不影响看板其余部分。
 
@@ -128,6 +180,7 @@ aether ui --open                    # http://127.0.0.1:7878
 
 - 大环倒计时（按 `nextSyncAt` 每秒插值，浏览器和服务端时钟偏差由 `/api/state` 的 `remainingSeconds` 校准）
 - 策略、排除项、待提交文件数、变更事件数、心跳、上次同步结果与消息
+- **多仓库列表**：`repositories` 超过 1 个时出现，逐行显示仓库名、路径、策略、状态点、待提交数与下一个倒计时；环形倒计时只显示**最近**的那个仓库并把仓库名标在数字上方（单仓时不渲染这块，页面与 0.4.0 一致）
 - 流程指示：监听变动 → 倒计时 → 提交 → 推送
 - 底部「上次备份」一行：直接读 `~/.aether/last-backup.json`，显示上传 / 跳过 / 失败数、距今时间、远端目录、总字节、耗时；失败数 > 0 时标红。从来没有备份过就显示「尚无记录」
 - **三态配色**：跟随系统 / 浅色 / 深色，右上角切换，选择存 `localStorage`；系统切换时只有「跟随系统」会跟着变。也可用 `?theme=light|dark` 强制（不写回存储，方便截图与分享链接）
@@ -268,28 +321,30 @@ aether::alist::upload_to_alist(url, token, local_path, remote_dir) -> Result<Str
 
 | 文件 | 职责 |
 | --- | --- |
-| `src/main.rs` | CLI 解析、启动校验、`status` 渲染与 `--watch`、`backup` 批量进度 / 汇总 / `--json` 与环境变量 |
-| `src/options.rs` | 策略枚举、时长解析、窗口常量 |
+| `src/main.rs` | CLI 解析、仓库来源决策（`--path` / 配置文件 / 单目录）、启动校验与多仓线程编排、`status` 渲染与 `--watch`、`backup` 批量进度 / 汇总 / `--json` 与环境变量 |
+| `src/config.rs` | `~/.aether/config.{yml,yaml,toml}` 探测与解析：多仓数组、每仓 strategy / delay_time / exclude_dirs、路径展开与字段级校验 |
+| `src/options.rs` | 策略枚举（含配置文件里的字符串解析）、时长解析、窗口常量 |
 | `src/filter.rs` | 路径段排除规则 |
 | `src/watcher.rs` | `notify` 递归监听 → mpsc 事件流 |
 | `src/git.rs` | git 命令封装 |
-| `src/engine.rs` | 三策略状态机、倒计时、心跳、同步执行 |
-| `src/state.rs` | 状态模型、原子持久化、心跳判定 |
+| `src/engine.rs` | 单仓库的三策略状态机、倒计时、心跳、同步执行；日志带仓库名前缀 |
+| `src/state.rs` | 状态模型（含 `repositories` 多仓数组与聚合规则）、按槽位写入、原子持久化、心跳判定 |
 | `src/alist.rs` | Alist `/api/fs/put` / `/api/fs/get` 阻塞请求、路径编码、响应判定、进度计数 |
 | `src/backup.rs` | 目录递归枚举、冲突策略、本地占用检测、断点接入、结构化 `BatchReport` |
 | `src/resume.rs` | 任务身份哈希、断点清单持久化与指纹失效、清单位置保护 |
 | `src/ui.rs` | 零依赖 HTTP 状态面板：`/` 单页看板（三态主题 + 内联 TDesign 图标）、`/api/state` 快照、`/healthz`；`UiServer` 可嵌入式启动 |
 | `tests/integration.rs` | 真实临时仓库 + bare remote 端到端测试 |
+| `tests/multi_repo.rs` | 真跑 `aether start`：配置文件驱动的双仓并行同步（各自策略 / 排除项）、无配置时的 CLI 单目录模式、配置缺失 / 字段非法 / 路径不存在时的退出码与状态文件残留 |
 | `tests/alist.rs` | 本地多请求 TCP mock server，验证 PUT/POST 请求形状、批量、排除、三策略与 CLI 退出码 |
 | `tests/ui.rs` | 真实 TCP 请求验证面板：首页 / JSON / 404 / 405 / 并发 / 无状态文件 / 心跳过期 |
 | `src/ui.rs` 内 `tests` | 配色与图标回归：两套主题的对比度、字面色拦截、`currentColor` 与 `viewBox` 拼写、无 emoji |
 
 ## 已知限制
 
-- 单实例：同一用户目录下只允许一个 watcher（`start` 检测到运行中会退出，码 3）。
+- 单实例：同一用户目录下只允许一个进程（`start` 检测到运行中会退出，码 3）。多仓库是**同一进程内的多个仓库**，不是多个进程。
 - `git push` 依赖已有 remote；首次推送自动 `push -u origin <branch>`，无 remote 时标记为 `partial`。
 - `never` 策略的提醒输出到启动终端，不写系统通知。
-- 排除目录名固定为 `.git` / `bin` / `obj`，尚未开放 CLI 自定义（扩展点已留在 `Options.excludes`）。
+- 配置文件修改后需要重启 `aether start` 才生效（没有热重载）；每个仓库的 remote / 分支仍由该仓库自身的 git 配置决定，不支持在配置文件里指定。
 - `backup` 的断点续传是**任务级**：已完成的文件不重传；但 Alist 没有 Range / 分片接口，单个大文件中断后仍需整文件重传。冲突判定只看云端存在性 + size，未做 hash / 时间戳比对。
 - 批量为顺序上传、未并发；大目录耗时较长。目录模式依赖 Alist 自动创建父目录，尚未实机验证。
 - `backup` 尚未接入 `start` 的自动同步流程（不会在 commit 后自动备份），两者相互独立。
@@ -300,6 +355,8 @@ aether::alist::upload_to_alist(url, token, local_path, remote_dir) -> Result<Str
 ## 测试覆盖
 
 `cargo test` 包含时长解析、路径过滤、状态原子读写/心跳、git add-commit-push 全链路、delay 倒计时重置只产生一次提交、never 不产生提交、`.git`/`bin`/`obj` 不触发、immediate 快速同步。集成测试使用真实临时 Git 仓库和 bare remote，不联网、不改动用户仓库。
+
+多仓配置部分覆盖：YAML / TOML 两种格式解析同一份结构、相对路径以配置文件目录为基准、`.git` 强制补回、未知字段（`exclude_dir`）与未知策略 / 非法时长报错到 `repositories[i].field`、空数组 / 空 path 拒绝、探测顺序（yml 优先于 toml）、显式 `--config` 必须存在；状态侧覆盖单仓镜像、多仓聚合（最近倒计时 / 最忙阶段 / 求和）、按槽位写入不串仓、未知槽位不 panic、旧版无 `repositories` 的状态文件仍可读。端到端用真实二进制跑两个仓库：各自策略与排除项生效、两边都产生第 2 次提交、无配置文件时退回 CLI 单目录、坏配置退出码 2 且不留下「启动中」状态。
 
 Alist 部分另外覆盖：远程路径归一化与 `..` 拒绝、中文/空格路径编码（`%20` 且无 `+`）、`AlistResponse` / `RemoteFile` 解析、以及用**本地多请求 TCP mock server** 接住真实 HTTP 请求，断言 `PUT /api/fs/put`、`POST /api/fs/get`、`Authorization`、编码后的 `File-Path`、`Content-Length`、原始文件字节流、`code != 200` / 非 JSON 的报错。
 
@@ -321,5 +378,6 @@ UI 部分覆盖：快照 JSON 的 camelCase 字段与 `state: null`、倒计时�
 | 2 | 断点续传与分片 | ✅ 已实现（任务级） | **字节级续传不可行**：Alist `/api/fs/put` 是整文件 PUT，官方无分片合并 / Range 接口（`Content-Range` 仅第三方 OpenList_Chunk fork）。已实现任务级断点：`src/resume.rs` 持久化已完成文件指纹到 `~/.aether/backups/`，逐项落盘、失败保留、成功后自清理，`--resume` / `--reset-resume` 控制。**遗留**：单文件中断仍需整文件重传。 |
 | 3 | 同步防冲突校验 | ✅ 已实现 | `POST /api/fs/get` 探测 + size 比对，默认 `skip`，另有 `overwrite` / `rename`；本地占用用 open 预检 + 上传前后 metadata 一致性。**遗留**：未做 hash / 时间戳大小比对；`--json` 的 `BatchReport.detail` 已结构化保留冲突原因，待 #4 的 UI 消息中心直接消费。 |
 | 4 | 系统托盘 / UI | ✅ 已实现（网页看板） | `src/ui.rs`：`aether ui` 起 `127.0.0.1:7878` 单页看板（大环倒计时 + 策略 / 待提交 / 心跳 / 上次同步 + 流程指示），`status --watch` 提供终端等价物，`/api/state` 供托盘复用。零新依赖、离线可用、引擎被杀也能显示未运行。**遗留**：只读（不能暂停 / 切策略 / 立即触发）、无鉴权故不对外监听、原生托盘未做；`BatchReport` 已接入看板（汇总数量 / 远端目录 / 字节 / 耗时，失败标红），但逐项冲突明细仍未展示。 |
+| 5 | 多仓库配置 | ✅ 已实现 | `src/config.rs` 读 `~/.aether/config.{yml,yaml,toml}`，每仓独立 strategy / delay_time / exclude_dirs，无配置时退回 CLI 单目录；`src/main.rs` 每仓一线程，`state.repositories` 承载多仓快照。**遗留**：配置无热重载，改完要重启；不支持在配置里指定 remote / 分支。 |
 
 关联现状：`backup` 已支持目录批量，但仍未接入 `start` 的 commit 后自动同步流程；详见「已知限制」。

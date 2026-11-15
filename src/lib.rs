@@ -1,5 +1,6 @@
 pub mod alist;
 pub mod backup;
+pub mod config;
 pub mod engine;
 pub mod filter;
 pub mod git;

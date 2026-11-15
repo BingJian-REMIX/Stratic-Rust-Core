@@ -27,7 +27,7 @@
 
 use crate::backup::BackupSummary;
 use crate::options::parse_duration;
-use crate::state::{is_running, now, State, StateStore};
+use crate::state::{is_running, now, repo_name, RepoState, State, StateStore};
 use serde::Serialize;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -57,22 +57,66 @@ struct Snapshot {
     heartbeat_age_seconds: u64,
     state_path: String,
     state: Option<State>,
+    /// 最近的一个倒计时。多仓库时环形进度只能表示一个截止时间，
+    /// 由服务端挑出最近的那个，前端不用自己比较。
+    next: Option<NextDeadline>,
     /// 最近一次 `aether backup` 的摘要；从未备份过为 `null`。
     last_backup: Option<BackupSummary>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct NextDeadline {
+    name: String,
+    repository: String,
+    strategy: String,
+    remaining_seconds: u64,
+    delay_seconds: u64,
+}
+
+fn next_deadline(repos: &[RepoState]) -> Option<NextDeadline> {
+    repos
+        .iter()
+        .filter(|repo| repo.next_sync_at > 0)
+        .min_by_key(|repo| repo.next_sync_at)
+        .map(|repo| NextDeadline {
+            name: if repo.name.is_empty() {
+                repo_name(&repo.path)
+            } else {
+                repo.name.clone()
+            },
+            repository: repo.path.clone(),
+            strategy: repo.strategy.clone(),
+            remaining_seconds: repo.next_sync_at.saturating_sub(now()),
+            delay_seconds: parse_duration(&repo.delay)
+                .map(|value| value.as_secs())
+                .unwrap_or(0),
+        })
 }
 
 fn snapshot(store: &StateStore, home: &Path) -> Snapshot {
     let state = store.load();
     let running = state.as_ref().map(is_running).unwrap_or(false);
-    let delay_seconds = state
+    let next = state
         .as_ref()
-        .and_then(|value| parse_duration(&value.delay).ok())
-        .map(|value| value.as_secs())
-        .unwrap_or(0);
-    let remaining_seconds = state
-        .as_ref()
-        .map(|value| value.next_sync_at.saturating_sub(now()))
-        .unwrap_or(0);
+        .and_then(|value| next_deadline(&value.repositories));
+    // 没有仓库级倒计时时（旧状态文件 / never 策略）退回顶层字段，
+    // 保证 0.4.0 写出的状态文件仍然解释得一样。
+    let delay_seconds = match &next {
+        Some(next) => next.delay_seconds,
+        None => state
+            .as_ref()
+            .and_then(|value| parse_duration(&value.delay).ok())
+            .map(|value| value.as_secs())
+            .unwrap_or(0),
+    };
+    let remaining_seconds = match &next {
+        Some(next) => next.remaining_seconds,
+        None => state
+            .as_ref()
+            .map(|value| value.next_sync_at.saturating_sub(now()))
+            .unwrap_or(0),
+    };
     let heartbeat_age_seconds = state
         .as_ref()
         .map(|value| now().saturating_sub(value.heartbeat_at))
@@ -85,6 +129,7 @@ fn snapshot(store: &StateStore, home: &Path) -> Snapshot {
         heartbeat_age_seconds,
         state_path: store.path().display().to_string().replace('\\', "/"),
         state,
+        next,
         last_backup: BackupSummary::load(home),
     }
 }
@@ -449,6 +494,28 @@ const INDEX_HTML: &str = r##"<!doctype html>
   .strip strong{font-size:13px; font-weight:600; color:var(--ink)}
   .strip .meta{font-size:11px; color:var(--muted); min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
   .strip .ok{color:var(--ok)} .strip .warn{color:var(--warn)} .strip .bad{color:var(--bad)}
+  /* 多仓库列表：单个仓库时不渲染（页面与 0.4.0 完全一致）。
+     `[hidden]` 的 display:none 来自 UA 样式表，会被下面的 display:flex 覆盖，
+     所以必须显式写一条；否则单仓时留下一个只有标题的空框。 */
+  .repos{background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:10px 13px; box-shadow:var(--shadow); display:flex; flex-direction:column; min-width:0}
+  .repos[hidden]{display:none}
+  .repos-head{display:flex; align-items:center; gap:7px; font-size:11px; color:var(--muted); letter-spacing:.04em; text-transform:uppercase}
+  .repos-head .ico{font-size:13px}
+  .repos-head .meta{margin-left:auto; font-size:11px; color:var(--muted); letter-spacing:0; text-transform:none}
+  .repo-row{display:flex; align-items:center; gap:10px; padding:7px 0; border-top:1px solid var(--line); min-width:0}
+  .repo-row:first-child{border-top:0; padding-top:6px}
+  .rdot{width:7px; height:7px; border-radius:50%; background:var(--muted); flex:0 0 auto}
+  .rdot[data-phase="syncing"]{background:var(--accent)}
+  .rdot[data-phase="countdown"]{background:var(--warn)}
+  .rdot[data-phase="watching"]{background:var(--ok)}
+  .rdot[data-phase="reminded"]{background:var(--warn)}
+  .rdot[data-phase="stopped"]{background:var(--bad)}
+  .rmain{display:flex; flex-direction:column; gap:1px; min-width:0; flex:1 1 auto}
+  .rmain strong{font-size:13px; font-weight:600; color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .rmain em{font-style:normal; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:100%}
+  .rside{display:flex; flex-direction:column; align-items:flex-end; gap:2px; flex:0 0 auto; max-width:45%; min-width:0}
+  .rside .pill{font-size:11px; padding:1px 8px; max-width:100%; overflow:hidden; text-overflow:ellipsis}
+  .rside .rmeta{font-size:11px; color:var(--muted); white-space:nowrap; overflow:hidden; text-overflow:ellipsis; max-width:100%}
   footer{display:flex; justify-content:space-between; gap:10px; font-size:11px; color:var(--muted); flex-wrap:wrap}
   .path{display:flex; align-items:center; gap:6px; min-width:0; color:var(--muted)}
   .path .ico{font-size:12px}
@@ -507,7 +574,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
           <circle class="bar" id="bar" cx="60" cy="60" r="52"
                   stroke-dasharray="326.7" stroke-dashoffset="326.7"></circle>
         </svg>
-        <div class="label"><span class="count" id="count">--:--</span><small id="countLabel">倒计时</small></div>
+        <div class="label"><small id="countRepo"></small><span class="count" id="count">--:--</span><small id="countLabel">倒计时</small></div>
       </div>
     </div>
     <div class="grid">
@@ -528,6 +595,14 @@ const INDEX_HTML: &str = r##"<!doctype html>
         <strong id="heartbeat">-</strong><em id="pid"></em>
       </div>
     </div>
+  </section>
+
+  <section class="repos" id="repoList" hidden>
+    <div class="repos-head">
+      <svg class="ico" aria-hidden="true"><use href="#i-folder"></use></svg>仓库
+      <span class="meta" id="repoCount"></span>
+    </div>
+    <div id="repoRows"></div>
   </section>
 
   <section class="flow">
@@ -629,14 +704,80 @@ function paintCountdown(){
   el('bar').style.strokeDashoffset = CIRC * (1 - progress);
 }
 
+/* 多仓库列表。行内容全部用 textContent 写入：路径来自文件系统，
+   拼进 innerHTML 会把 & 或 < 当成标记。 */
+function repoSummary(repo, nowSec){
+  const bits = [];
+  if (repo.nextSyncAt) {
+    bits.push('还有 ' + fmt(repo.nextSyncAt - nowSec));
+  } else {
+    bits.push(LABEL[repo.state] || repo.state || '-');
+  }
+  bits.push((repo.pendingChanges || 0) + ' 待提交');
+  return bits.join(' · ');
+}
+
+function paintRepos(state){
+  const list = state && state.repositories ? state.repositories : [];
+  const box = el('repoList');
+  if (list.length < 2) {
+    box.hidden = true;
+    el('repoRows').textContent = '';
+    return;
+  }
+  box.hidden = false;
+  el('repoCount').textContent = list.length + ' 个 · 各自独立配置';
+  const rows = el('repoRows');
+  rows.textContent = '';
+  const nowSec = Math.floor(Date.now() / 1000);
+  list.forEach(function (repo) {
+    const row = document.createElement('div');
+    row.className = 'repo-row';
+
+    const dot = document.createElement('span');
+    dot.className = 'rdot';
+    dot.dataset.phase = repo.state || '';
+
+    const main = document.createElement('div');
+    main.className = 'rmain';
+    const name = document.createElement('strong');
+    name.textContent = repo.name || repo.path || '-';
+    const path = document.createElement('em');
+    path.className = 'mono';
+    path.textContent = repo.path || '';
+    path.title = repo.path || '';
+    main.appendChild(name);
+    main.appendChild(path);
+
+    const side = document.createElement('div');
+    side.className = 'rside';
+    const strategy = document.createElement('span');
+    strategy.className = 'pill';
+    strategy.textContent = repo.strategy === 'delay' ? 'delay · ' + repo.delay : (repo.strategy || '-');
+    const meta = document.createElement('span');
+    meta.className = 'rmeta';
+    meta.textContent = repoSummary(repo, nowSec);
+    side.appendChild(strategy);
+    side.appendChild(meta);
+
+    row.appendChild(dot);
+    row.appendChild(main);
+    row.appendChild(side);
+    rows.appendChild(row);
+  });
+}
+
 function render(data){
   const st = data.state || {};
+  const repos = st.repositories || [];
   document.body.dataset.running = data.running ? 'on' : 'off';
   el('status').textContent = data.running ? (LABEL[st.state] || st.state || '运行中') : '未运行';
   el('repo').textContent = st.repository || '（尚无状态文件）';
-  el('repo').title = st.repository || '';
+  el('repo').title = repos.length > 1 ? repos.map(function (repo) { return repo.path; }).join('\n') : (st.repository || '');
 
-  const strategy = st.strategy === 'delay' ? 'delay · ' + st.delay : (st.strategy || '-');
+  const strategy = st.strategy === 'delay'
+    ? 'delay · ' + st.delay
+    : (st.strategy === 'mixed' ? '每仓独立' : (st.strategy || '-'));
   el('strategy').textContent = strategy;
   el('excluded').textContent = st.excluded && st.excluded.length ? '排除 ' + st.excluded.join(' / ') : '';
   el('pending').textContent = (st.pendingChanges || 0) + ' 个文件';
@@ -652,9 +793,13 @@ function render(data){
   el('heartbeat').textContent = data.running ? data.heartbeatAgeSeconds + 's 前' : '已停止';
   el('pid').textContent = st.pid ? 'PID ' + st.pid : '';
 
-  deadline = st.nextSyncAt || 0;
-  delaySeconds = data.delaySeconds || 0;
+  /* 多仓时环形只能表示最近的一个截止时间，仓库名写在数字上方。 */
+  const next = data.next || null;
+  el('countRepo').textContent = next && repos.length > 1 ? next.name : '';
+  deadline = next ? Math.floor(Date.now() / 1000) + next.remainingSeconds : (st.nextSyncAt || 0);
+  delaySeconds = next ? next.delaySeconds : (data.delaySeconds || 0);
   paintCountdown();
+  paintRepos(st);
 
   const steps = document.querySelectorAll('.step');
   steps.forEach((node) => {
@@ -694,7 +839,7 @@ poll();
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::state::{now, states};
+    use crate::state::{now, states, RepoState};
     use tempfile::TempDir;
 
     fn snapshot_for(state: Option<State>) -> Snapshot {
@@ -1046,5 +1191,79 @@ mod tests {
         // 与 transparent 混合会透出页底色，深色下比面板更黑，形成一块「黑洞」。
         assert!(INDEX_HTML.contains("color-mix(in srgb,var(--accent) 12%,var(--panel))"));
         assert!(!INDEX_HTML.contains("var(--accent) 8%,transparent"));
+    }
+
+    #[test]
+    fn nearest_deadline_wins_across_repositories() {
+        let dir = TempDir::new().unwrap();
+        let store = StateStore::new(dir.path());
+        let first = RepoState {
+            path: "D:/src/aether".into(),
+            name: "aether".into(),
+            strategy: "delay".into(),
+            delay: "10m".into(),
+            state: states::COUNTDOWN.into(),
+            next_sync_at: now() + 600,
+            ..Default::default()
+        };
+        let second = RepoState {
+            path: "D:/src/blog".into(),
+            name: "blog".into(),
+            strategy: "delay".into(),
+            delay: "30s".into(),
+            state: states::COUNTDOWN.into(),
+            next_sync_at: now() + 20,
+            ..Default::default()
+        };
+        let mut state = State {
+            pid: 1,
+            heartbeat_at: now(),
+            repositories: vec![first, second],
+            ..Default::default()
+        };
+        crate::state::aggregate(&mut state);
+        store.save(&state).unwrap();
+
+        let value = snapshot(&store, dir.path());
+        let next = value.next.expect("multi-repo state should expose a deadline");
+        assert_eq!(next.name, "blog", "环形进度取最近的那个仓库");
+        assert_eq!(next.delay_seconds, 30, "进度环按该仓库自己的延时算比例");
+        assert!(next.remaining_seconds <= 20);
+        assert_eq!(value.delay_seconds, 30);
+        assert_eq!(value.remaining_seconds, next.remaining_seconds);
+    }
+
+    #[test]
+    fn legacy_state_without_repositories_still_reports_a_deadline() {
+        // 0.4.0 写的状态文件没有 repositories，不能因此丢掉倒计时。
+        let mut state = State::default();
+        state.strategy = "delay".into();
+        state.delay = "10m".into();
+        state.state = states::COUNTDOWN.into();
+        state.heartbeat_at = now();
+        state.next_sync_at = now() + 120;
+
+        let value = snapshot_for(Some(state));
+        assert!(value.next.is_none());
+        assert_eq!(value.delay_seconds, 600);
+        assert!(value.remaining_seconds <= 120);
+    }
+
+    #[test]
+    fn hidden_repository_list_actually_disappears() {
+        // `[hidden]` 的 display:none 来自 UA 样式表，会被 `.repos{display:flex}`
+        // 覆盖，单仓时就会留下一个只有「仓库」标题的空框。
+        assert!(INDEX_HTML.contains(".repos[hidden]{display:none}"));
+    }
+
+    #[test]
+    fn page_carries_the_repository_list_wiring() {
+        assert!(INDEX_HTML.contains("id=\"repoList\""));
+        assert!(INDEX_HTML.contains("id=\"repoRows\""));
+        assert!(INDEX_HTML.contains("id=\"countRepo\""));
+        assert!(INDEX_HTML.contains("function paintRepos"));
+        assert!(INDEX_HTML.contains("paintRepos(st)"));
+        // 列表只在多仓时出现：单仓页面的布局不该被这段改动影响。
+        assert!(INDEX_HTML.contains("if (list.length < 2)"));
     }
 }

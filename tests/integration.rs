@@ -115,7 +115,7 @@ fn start_engine(
         delay,
         excludes,
     };
-    let engine = Engine::new(opts, fixture.git(), watcher, Arc::clone(&shared));
+    let engine = Engine::new(opts, fixture.git(), watcher, Arc::clone(&shared), 0);
     let stop_for_thread = Arc::clone(&stop);
     let handle = thread::spawn(move || engine.run(stop_for_thread).unwrap());
     (shared, stop, handle)

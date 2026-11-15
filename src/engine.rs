@@ -13,11 +13,18 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const POLL_SLICE: Duration = Duration::from_millis(200);
 
 /// Strategy state machine: coalesces a burst of file events into one sync.
+///
+/// 一个 `Engine` 只负责一个仓库：多仓库时由 `main` 每个仓库起一个实例，
+/// 各自的 watcher / 倒计时 / 策略互不干扰，共享同一份状态文件。
 pub struct Engine {
     opts: Options,
     git: GitClient,
     watcher: RepoWatcher,
     shared: Arc<SharedState>,
+    /// 本引擎在 `State::repositories` 里的下标。
+    slot: usize,
+    /// 日志前缀：仓库目录名，多仓并行时用来分辨输出来自谁。
+    label: String,
     last_reminder: Mutex<Instant>,
 }
 
@@ -27,12 +34,16 @@ impl Engine {
         git: GitClient,
         watcher: RepoWatcher,
         shared: Arc<SharedState>,
+        slot: usize,
     ) -> Self {
+        let label = opts.name();
         Self {
             opts,
             git,
             watcher,
             shared,
+            slot,
+            label,
             last_reminder: Mutex::new(Instant::now() - REMINDER_THROTTLE),
         }
     }
@@ -44,13 +55,21 @@ impl Engine {
     pub fn run(&self, stop: Arc<AtomicBool>) -> io::Result<()> {
         let heartbeat = self.spawn_heartbeat(Arc::clone(&stop));
         self.publish(states::WATCHING, 0);
-        Self::log(&format!("watching {}", self.git.workdir().display()));
-        Self::log(&format!(
+        self.log(&format!("watching {}", self.git.workdir().display()));
+        self.log(&format!(
             "strategy {}; excluded: {}",
             self.opts.strategy_label(),
             self.opts.excludes.join(", ")
         ));
-        Self::log(&format!("state file: {}", self.shared.store_path().display()));
+        match self.git.remotes() {
+            Ok(result) if !result.stdout.trim().is_empty() => {
+                let first = result.stdout.lines().next().unwrap_or_default().trim();
+                self.log(&format!("remote: {first}"));
+            }
+            _ => self.log(
+                "warning: no git remote; commits stay local and push is reported as failed",
+            ),
+        }
 
         while !stop.load(Ordering::Relaxed) {
             let first = match self.watcher.events.recv_timeout(POLL_SLICE) {
@@ -70,7 +89,7 @@ impl Engine {
             let window = self.opts.trigger_window();
             let mut deadline = Instant::now() + window;
             self.publish(states::COUNTDOWN, now() + window.as_secs());
-            Self::log(&format!(
+            self.log(&format!(
                 "change detected; sync in {}",
                 crate::options::format_duration(window)
             ));
@@ -83,7 +102,7 @@ impl Engine {
         }
 
         self.publish(states::STOPPED, 0);
-        Self::log("watcher stopped");
+        self.log("watcher stopped");
         let _ = heartbeat.join();
         Ok(())
     }
@@ -130,7 +149,7 @@ impl Engine {
         match event {
             WatchEvent::Changed(_) => 1,
             WatchEvent::Error(message) => {
-                Self::log(&format!("warning: watcher error: {message}; treating as a change"));
+                self.log(&format!("warning: watcher error: {message}; treating as a change"));
                 1
             }
         }
@@ -140,9 +159,9 @@ impl Engine {
         if count == 0 {
             return;
         }
-        self.shared.update(|state| {
-            state.events_seen += count;
-            state.last_change_at = now();
+        self.shared.update_repo(self.slot, |repo| {
+            repo.events_seen += count;
+            repo.last_change_at = now();
         });
     }
 
@@ -170,26 +189,26 @@ impl Engine {
                 }
             })
             .unwrap_or(0);
-        self.shared.update(|state| state.pending_changes = pending);
+        self.shared.update_repo(self.slot, |repo| repo.pending_changes = pending);
         self.publish(states::REMINDED, 0);
-        Self::log(&format!(
+        self.log(&format!(
             "[never] {pending} pending change(s). No commit/push performed. Sync manually when ready."
         ));
     }
 
     fn sync(&self) {
         self.publish(states::SYNCING, 0);
-        Self::log("sync started: git add . -> git commit -m \"Aether Auto-Sync\" -> git push");
+        self.log("sync started: git add . -> git commit -m \"Aether Auto-Sync\" -> git push");
 
         let (result, message) = self.execute_sync();
-        self.shared.update(|state| {
-            state.last_sync_at = now();
-            state.last_sync_result = result.clone();
-            state.last_sync_message = message.clone();
-            state.pending_changes = 0;
+        self.shared.update_repo(self.slot, |repo| {
+            repo.last_sync_at = now();
+            repo.last_sync_result = result.clone();
+            repo.last_sync_message = message.clone();
+            repo.pending_changes = 0;
         });
         self.publish(states::WATCHING, 0);
-        Self::log(&format!("sync {}: {message}", result.to_uppercase()));
+        self.log(&format!("sync {}: {message}", result.to_uppercase()));
     }
 
     fn execute_sync(&self) -> (String, String) {
@@ -241,10 +260,9 @@ impl Engine {
     }
 
     fn publish(&self, state: &str, next_sync_at: u64) {
-        self.shared.update(|snapshot| {
-            snapshot.state = state.to_string();
-            snapshot.next_sync_at = next_sync_at;
-            snapshot.heartbeat_at = now();
+        self.shared.update_repo(self.slot, |repo| {
+            repo.state = state.to_string();
+            repo.next_sync_at = next_sync_at;
         });
     }
 
@@ -263,8 +281,18 @@ impl Engine {
         })
     }
 
-    fn log(message: &str) {
-        let secs = now() % 86_400;
-        println!("[{:02}:{:02}:{:02}Z] {message}", secs / 3_600, (secs % 3_600) / 60, secs % 60);
+    fn log(&self, message: &str) {
+        log_line(&self.label, message);
     }
+}
+
+/// 带来源前缀的日志行。多仓并行时前缀就是仓库目录名。
+pub fn log_line(label: &str, message: &str) {
+    let secs = now() % 86_400;
+    println!(
+        "[{:02}:{:02}:{:02}Z] [{label}] {message}",
+        secs / 3_600,
+        (secs % 3_600) / 60,
+        secs % 60
+    );
 }
