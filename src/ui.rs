@@ -10,6 +10,20 @@
 //!
 //! 只监听 `127.0.0.1`：面板没有鉴权，暴露到 0.0.0.0 等于把仓库路径与提交信息
 //! 公开到局域网。
+//!
+//! # 配色约定（改样式前必读）
+//!
+//! 这个页面同时支持浅色 / 深色 / 跟随系统三种模式，**所有颜色只能来自
+//! `:root` 与 `html[data-resolved="dark"]` 里的 CSS 变量**。
+//!
+//! 一旦在组件里写死颜色，就会出现本项目反复踩过的「黑底黑字」：
+//! 暗色下 `--panel` 是近黑色，而写死的 `color:#101620` 仍是深色，整块文字读不出来。
+//! 反过来写死 `background:#fff` 配上主题文字色，则在暗色下变成白底白字。
+//! 因此：
+//!
+//! * 文字色只允许 `var(--*)` / `currentColor` / `inherit`（有测试拦截字面色）；
+//! * 内联 SVG 图标必须自带 `stroke="currentColor"`，否则 SVG 默认填充是黑色；
+//! * 两套主题的 `--ink` 与 `--panel` 亮度必须反向（有对比度测试拦截）。
 
 use crate::backup::BackupSummary;
 use crate::options::parse_duration;
@@ -158,7 +172,7 @@ fn handle_connection(mut stream: TcpStream, home: &Path) {
         return;
     }
 
-    let store = StateStore::new(&home);
+    let store = StateStore::new(home);
     match path {
         "/" | "/index.html" => write_response(
             &mut stream,
@@ -168,7 +182,7 @@ fn handle_connection(mut stream: TcpStream, home: &Path) {
         ),
         "/api/state" => {
             let body =
-                serde_json::to_vec(&snapshot(&store, &home)).unwrap_or_else(|_| b"{}".to_vec());
+                serde_json::to_vec(&snapshot(&store, home)).unwrap_or_else(|_| b"{}".to_vec());
             write_response(
                 &mut stream,
                 "200 OK",
@@ -264,81 +278,225 @@ fn open_in_browser(url: &str) {
 }
 
 const INDEX_HTML: &str = r##"<!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-theme="auto" data-resolved="light">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Aether · 同步状态</title>
-<style>
-  :root{
-    --bg:#f6f7f9; --panel:#ffffff; --ink:#15181d; --muted:#6b7280;
-    --line:#e5e7eb; --accent:#2563eb; --ok:#16a34a; --warn:#d97706; --bad:#dc2626;
-    --shadow:0 1px 2px rgba(16,24,40,.06),0 8px 24px -12px rgba(16,24,40,.18);
+<script>
+/* 主题必须在首帧之前定下来，否则深色用户会看到一次白闪。
+   data-resolved 是 CSS 唯一的着色依据：auto 时由 matchMedia 折算成 light / dark。
+   ?theme=light|dark 优先于本地存储，方便分享链接与截图，但不写回存储。 */
+(function () {
+  var root = document.documentElement;
+  var media = window.matchMedia('(prefers-color-scheme: dark)');
+  var choice = 'auto';
+  try {
+    var fromUrl = new URLSearchParams(window.location.search).get('theme');
+    choice = fromUrl || localStorage.getItem('aether-theme') || 'auto';
+  } catch (error) { /* 隐私模式下 localStorage 会抛异常，退回 auto */ }
+  if (choice !== 'light' && choice !== 'dark') { choice = 'auto'; }
+
+  function resolve() {
+    root.setAttribute('data-theme', choice);
+    root.setAttribute('data-resolved', choice === 'auto' ? (media.matches ? 'dark' : 'light') : choice);
   }
-  @media (prefers-color-scheme: dark){
-    :root{
-      --bg:#0b0d10; --panel:#14171c; --ink:#e8eaed; --muted:#9aa3af;
-      --line:#232830; --accent:#5b9dff; --ok:#4ade80; --warn:#fbbf24; --bad:#f87171;
-      --shadow:0 1px 2px rgba(0,0,0,.4),0 12px 32px -16px rgba(0,0,0,.8);
+
+  resolve();
+  window.__theme = {
+    get: function () { return choice; },
+    set: function (next) {
+      choice = (next === 'light' || next === 'dark') ? next : 'auto';
+      try { localStorage.setItem('aether-theme', choice); } catch (error) {}
+      resolve();
     }
+  };
+  /* 只有 auto 模式跟随系统切换；显式选择过就不再被系统改写。 */
+  if (media.addEventListener) {
+    media.addEventListener('change', function () { if (choice === 'auto') { resolve(); } });
+  }
+})();
+</script>
+<style>
+  /* ── 唯一的颜色来源 ────────────────────────────────────────────────
+     组件里禁止出现字面颜色。深色主题下 --panel 接近纯黑，
+     此时写死 color:#101620 就是「黑底黑字」；写死 background:#fff 则是白底白字。
+     改配色只改下面两个块。 */
+  :root{
+    color-scheme: light;
+    --bg:#f1f4f8;
+    --panel:#ffffff;
+    --panel-soft:#f6f8fb;
+    /* 比 --bg 更深的「凹槽」：分段控件轨道用它，选中块用 --panel 才形成凸起。
+       若轨道用 --panel-soft、选中用 --panel，深色主题下两者亮度会反过来。 */
+    --sunken:#e8ecf2;
+    --ink:#101620;
+    --ink-soft:#39424f;
+    --muted:#5f6a76;
+    --line:#e2e7ee;
+    --line-strong:#ccd4de;
+    --accent:#2563eb;
+    --ok:#15803d;
+    --warn:#b45309;
+    --bad:#c9252d;
+    --track:#e3e9f1;
+    --shadow:0 1px 2px rgba(16,24,40,.05),0 10px 28px -18px rgba(16,24,40,.3);
+  }
+  html[data-resolved="dark"]{
+    color-scheme: dark;
+    --bg:#0a0e14;
+    --panel:#131a23;
+    --panel-soft:#18202b;
+    --sunken:#06090d;
+    --ink:#e9eef6;
+    --ink-soft:#c9d2de;
+    --muted:#96a2b1;
+    --line:#26303c;
+    --line-strong:#374250;
+    --accent:#74b0ff;
+    --ok:#4ade80;
+    --warn:#fbbf24;
+    --bad:#ff7b72;
+    --track:#26303c;
+    --shadow:0 1px 2px rgba(0,0,0,.55),0 14px 34px -20px rgba(0,0,0,.9);
   }
   *{box-sizing:border-box}
-  html,body{height:100%}
+  /* 表单控件不吃 UA 默认色（buttontext 会随系统主题反相，是暗色下最难查的一类黑字）。 */
+  button{font:inherit; color:inherit; background:none; border:0; padding:0; cursor:pointer; -webkit-appearance:none; appearance:none}
+  html{min-height:100%}
   body{
-    margin:0; background:var(--bg); color:var(--ink);
+    margin:0; min-height:100vh; background:var(--bg); color:var(--ink);
     font:14px/1.55 ui-sans-serif,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;
-    display:flex; align-items:center; justify-content:center; padding:28px;
+    display:flex; justify-content:center; padding:28px 20px;
+    -webkit-text-size-adjust:100%;
   }
-  .shell{width:min(880px,100%); min-width:0; display:flex; flex-direction:column; gap:18px}
-  header{display:flex; align-items:center; justify-content:space-between; gap:16px; flex-wrap:wrap}
-  .brand{display:flex; align-items:center; gap:10px; min-width:0}
-  .brand h1{font-size:18px; margin:0; letter-spacing:-.01em}
-  .dot{width:9px; height:9px; border-radius:50%; background:var(--muted); box-shadow:0 0 0 4px color-mix(in srgb,var(--muted) 18%,transparent)}
-  body[data-running="on"] .dot{background:var(--ok); box-shadow:0 0 0 4px color-mix(in srgb,var(--ok) 20%,transparent)}
-  .pill{font-size:12px; padding:3px 10px; border-radius:999px; border:1px solid var(--line); color:var(--muted); background:var(--panel)}
-  body[data-running="on"] .pill{color:var(--ok); border-color:color-mix(in srgb,var(--ok) 35%,var(--line))}
+  .shell{width:min(880px,100%); min-width:0; margin:auto; display:flex; flex-direction:column; gap:16px}
+  /* 图标精灵：不能 display:none，否则部分浏览器不渲染 <use> 的引用。 */
+  .sprite{position:absolute; width:0; height:0; overflow:hidden}
+  /* 图标颜色一律 currentColor，跟随所在文字；fill:none 由 TDesign stroke 图标自身保证。 */
+  .ico{width:1em; height:1em; flex:0 0 auto; display:block; color:inherit; fill:none}
+  header{display:flex; align-items:center; gap:10px 14px; flex-wrap:wrap}
+  .brand{display:flex; align-items:center; gap:9px; min-width:0}
+  .logo{
+    display:grid; place-items:center; width:28px; height:28px; border-radius:9px; font-size:17px;
+    border:1px solid var(--line); background:var(--panel-soft); color:var(--accent);
+  }
+  .brand h1{font-size:18px; margin:0; letter-spacing:-.01em; color:var(--ink)}
+  .dot{width:8px; height:8px; border-radius:50%; background:var(--muted); box-shadow:0 0 0 4px var(--line)}
+  body[data-running="on"] .dot{background:var(--ok); box-shadow:0 0 0 4px color-mix(in srgb,var(--ok) 22%,var(--panel))}
+  .pill{
+    font-size:12px; padding:3px 10px; border-radius:999px;
+    border:1px solid var(--line); color:var(--muted); background:var(--panel);
+    white-space:nowrap;
+  }
+  body[data-running="on"] .pill{color:var(--ok); border-color:var(--ok)}
+  .tools{display:flex; align-items:center; gap:10px; margin-left:auto; min-width:0; flex:1 1 auto; justify-content:flex-end}
+  /* 主题切换：用 aria-pressed 表示选中，避免额外的状态类。
+     轨道 --sunken 比 --bg 更深，选中块 --panel 更亮，两个主题都成立。 */
+  .seg{display:inline-flex; gap:2px; padding:3px; border:1px solid var(--line); border-radius:10px; background:var(--sunken); flex:0 0 auto}
+  .seg button{
+    width:28px; height:24px; display:grid; place-items:center; border-radius:7px; font-size:15px;
+    color:var(--muted); background:transparent; border:1px solid transparent;
+    transition:color .15s, background .15s, border-color .15s;
+  }
+  .seg button:hover{color:var(--ink)}
+  .seg button[aria-pressed="true"]{color:var(--ink); background:var(--panel); border-color:var(--line-strong)}
+  .seg button:focus-visible{outline:2px solid var(--accent); outline-offset:2px}
   /* 仓库路径可能很长：允许收缩并省略号截断，否则 nowrap 的 max-content 会把整页撑宽。 */
-  .repo{font-size:12px; color:var(--muted); flex:1 1 auto; min-width:0; max-width:52ch; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
-  .hero{display:grid; grid-template-columns:190px 1fr; gap:18px; align-items:stretch}
+  .repo{font-size:12px; color:var(--muted); flex:1 1 12ch; min-width:0; max-width:44ch; text-align:right; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  @media (max-width:560px){
+    body{padding:18px 14px}
+    .tools{flex-basis:100%; order:3}
+    .repo{text-align:left; max-width:none; flex:1 1 auto}
+  }
+  .hero{display:grid; grid-template-columns:190px 1fr; gap:14px; align-items:stretch}
   @media (max-width:640px){ .hero{grid-template-columns:1fr} }
-  .ring{background:var(--panel); border:1px solid var(--line); border-radius:18px; box-shadow:var(--shadow); display:grid; place-items:center; padding:14px}
-  .ring svg{width:158px; height:158px; transform:rotate(-90deg)}
+  .ring{background:var(--panel); border:1px solid var(--line); border-radius:18px; box-shadow:var(--shadow); display:grid; place-items:center; padding:14px; min-width:0}
+  .ring svg{width:158px; height:158px; transform:rotate(-90deg); fill:none}
   .ring circle{fill:none; stroke-width:8; stroke-linecap:round}
-  .track{stroke:var(--line)}
+  .track{stroke:var(--track)}
   .bar{stroke:var(--accent); transition:stroke-dashoffset .28s linear, stroke .3s}
-  .ring .label{position:absolute; display:flex; flex-direction:column; align-items:center; gap:2px; text-align:center}
   .ring-wrap{position:relative; display:grid; place-items:center}
-  .count{display:block; font-size:26px; font-weight:650; letter-spacing:-.02em; font-variant-numeric:tabular-nums; line-height:1.1}
+  .ring .label{position:absolute; display:flex; flex-direction:column; align-items:center; gap:2px; text-align:center; color:var(--ink)}
+  .count{display:block; font-size:26px; font-weight:650; letter-spacing:-.02em; font-variant-numeric:tabular-nums; line-height:1.1; color:var(--ink)}
   /* small 与 .count 是兄弟节点，选择器不能写成 `.count small`（子代），否则整行挤在一起。 */
   .ring .label small{display:block; font-size:11px; font-weight:500; color:var(--muted); letter-spacing:0; line-height:1.2}
   .grid{display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px}
   /* 手机宽度下两列会挤成豆腐块，改成单列。必须写在 `.grid` 之后才生效。 */
   @media (max-width:520px){ .grid{grid-template-columns:1fr} }
-  .card{background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:12px 14px; box-shadow:var(--shadow); min-width:0}
-  .card span{display:block; font-size:11px; color:var(--muted); letter-spacing:.04em; text-transform:uppercase}
-  .card strong{display:block; font-size:16px; font-weight:600; margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
-  .card em{display:block; font-style:normal; font-size:12px; color:var(--muted); margin-top:2px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
-  .flow{display:flex; gap:8px; flex-wrap:wrap; background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:12px 14px; box-shadow:var(--shadow)}
-  .step{display:flex; align-items:center; gap:8px; font-size:12px; color:var(--muted); padding:4px 10px; border-radius:999px; border:1px dashed var(--line)}
-  .step.on{color:var(--ink); border-style:solid; border-color:color-mix(in srgb,var(--accent) 45%,var(--line)); background:color-mix(in srgb,var(--accent) 8%,transparent)}
-  .step i{width:6px; height:6px; border-radius:50%; background:currentColor; opacity:.5}
-  .step.on i{opacity:1; background:var(--accent)}
+  .card{background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:11px 13px; box-shadow:var(--shadow); min-width:0}
+  .card .k{display:flex; align-items:center; gap:6px; font-size:11px; color:var(--muted); letter-spacing:.04em; text-transform:uppercase}
+  .card .k .ico{font-size:14px}
+  .card strong{display:block; font-size:15px; font-weight:600; margin-top:3px; color:var(--ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .card em{display:block; font-style:normal; font-size:12px; color:var(--muted); margin-top:1px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+  .card strong.ok{color:var(--ok)}
+  .card strong.warn{color:var(--warn)}
+  .card strong.bad{color:var(--bad)}
+  .flow{display:flex; gap:8px; flex-wrap:wrap; background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:11px 13px; box-shadow:var(--shadow)}
+  .step{
+    display:flex; align-items:center; gap:7px; font-size:12px; color:var(--muted);
+    padding:4px 11px; border-radius:999px; border:1px dashed var(--line-strong); background:var(--panel-soft);
+  }
+  .step .ico{font-size:15px}
+  /* 选中态：背景由 --accent 与 --panel 混合，永远落在面板色上，
+     不能混 transparent —— 那会透出页底，暗色下变成一块更黑的底。 */
+  .step.on{color:var(--ink); border-style:solid; border-color:var(--accent); background:color-mix(in srgb,var(--accent) 12%,var(--panel))}
+  .step.on .ico{color:var(--accent)}
   /* 备份摘要：一行式，和上面两张面板区分开。 */
-  .strip{display:flex; align-items:center; gap:10px 14px; flex-wrap:wrap; background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:11px 14px; box-shadow:var(--shadow)}
-  .strip .k{font-size:11px; color:var(--muted); letter-spacing:.04em; text-transform:uppercase}
-  .strip strong{font-size:13px; font-weight:600}
+  .strip{display:flex; align-items:center; gap:8px 14px; flex-wrap:wrap; background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:10px 13px; box-shadow:var(--shadow)}
+  .strip .k{display:flex; align-items:center; gap:6px; font-size:11px; color:var(--muted); letter-spacing:.04em; text-transform:uppercase}
+  .strip .k .ico{font-size:13px}
+  .strip strong{font-size:13px; font-weight:600; color:var(--ink)}
   .strip .meta{font-size:11px; color:var(--muted); min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
   .strip .ok{color:var(--ok)} .strip .warn{color:var(--warn)} .strip .bad{color:var(--bad)}
-  footer{display:flex; justify-content:space-between; gap:12px; font-size:11px; color:var(--muted); flex-wrap:wrap}
-  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:60ch}
+  footer{display:flex; justify-content:space-between; gap:10px; font-size:11px; color:var(--muted); flex-wrap:wrap}
+  .path{display:flex; align-items:center; gap:6px; min-width:0; color:var(--muted)}
+  .path .ico{font-size:12px}
+  .mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:56ch}
   .offline{color:var(--bad)}
 </style>
 </head>
 <body data-running="off">
+<!-- 图标内联自 tdesign-icons-svg 0.4.8（MIT，Copyright (c) 2021-present TDesign）。
+     处理过两处：view-box 属性名笔误修正为 viewBox；去掉无定义的 clip-path 与透明占位路径。
+     所有 path 显式 stroke="currentColor"，漏掉就会退回 SVG 默认的黑色填充。 -->
+<svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-sync" viewBox="0 0 24 24" fill="none"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" d="M21.448 13C20.9483 17.7767 16.909 21.5 12 21.5C8.18227 21.5 4.89052 19.248 3.38065 16M2.5 20.5V15.5H5.5M2.55176 11C3.05145 6.22334 7.09079 2.5 11.9998 2.5C15.8175 2.5 19.1092 4.75197 20.6191 8M21.4998 3.5V8.5H18.4998"/></symbol>
+  <symbol id="i-watch" viewBox="0 0 24 24" fill="none"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" d="M11.9997 4C6.86881 4 2.52275 7.36017 1.04199 12C2.52275 16.6398 6.86881 20 11.9997 20C17.1306 20 21.4766 16.6398 22.9574 12C21.4766 7.36017 17.1306 4 11.9997 4Z"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" d="M16 12C16 14.2091 14.2091 16 12 16C9.79086 16 8 14.2091 8 12C8 9.79086 9.79086 8 12 8C14.2091 8 16 9.79086 16 12Z"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24" fill="none"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" d="M2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12Z"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" d="M12 6.5L12 12L15 15"/></symbol>
+  <symbol id="i-commit" viewBox="0 0 24 24" fill="none"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" d="M8 12H2M8 12C8 14.2091 9.79086 16 12 16C14.2091 16 16 14.2091 16 12M8 12C8 9.79086 9.79086 8 12 8C14.2091 8 16 9.79086 16 12M16 12H22"/></symbol>
+  <symbol id="i-push" viewBox="0 0 24 24" fill="none"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" d="M4 17.4003C2.21916 16.4899 1 14.6373 1 12.5C1 9.79943 2.94636 7.55346 5.51282 7.08835C5.72518 3.69029 8.54842 1 12 1C15.4516 1 18.2748 3.69029 18.4872 7.08835C21.0536 7.55346 23 9.79943 23 12.5C23 14.6373 21.7808 16.4899 20 17.4003"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" d="M8 15L12 11L16 15M12 22V12.25"/></symbol>
+  <symbol id="i-branch" viewBox="0 0 24 24" fill="none"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" d="M5.5 15V9M18.5 8.5V9.5C18.5 11.1569 17.1569 12.5 15.5 12.5H8.5C6.84315 12.5 5.5 13.8431 5.5 15.5M18.5 8.5C17.1193 8.5 16 7.38071 16 6C16 4.61929 17.1193 3.5 18.5 3.5C19.8807 3.5 21 4.61929 21 6C21 7.38071 19.8807 8.5 18.5 8.5ZM5.5 15.5C6.88071 15.5 8 16.6193 8 18C8 19.3807 6.88071 20.5 5.5 20.5C4.11929 20.5 3 19.3807 3 18C3 16.6193 4.11929 15.5 5.5 15.5ZM8 6C8 4.61929 6.88071 3.5 5.5 3.5C4.11929 3.5 3 4.61929 3 6C3 7.38071 4.11929 8.5 5.5 8.5C6.88071 8.5 8 7.38071 8 6Z"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24" fill="none"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" d="M2 12C2 6.47715 6.47715 2 12 2C17.5228 2 22 6.47715 22 12C22 17.5228 17.5228 22 12 22C6.47715 22 2 17.5228 2 12Z"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" d="M16.5 9L10.5 15L7.5 12"/></symbol>
+  <symbol id="i-heart" viewBox="0 0 24 24" fill="none"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" d="M4.19633 12.1965C2.15461 10.1548 2.15461 6.84451 4.19634 4.80278C6.23806 2.76105 9.54836 2.76105 11.5901 4.80278L12.0008 5.21354L12.4108 4.80429C14.4525 2.76256 17.7628 2.76256 19.8046 4.80429C21.8463 6.84602 21.8463 10.1563 19.8046 12.198L12 20.0011L4.19633 12.1965Z"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24" fill="none"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" d="M2 3.5H9L11 6H22V20H2V3.5Z"/></symbol>
+  <symbol id="i-sun" viewBox="0 0 24 24" fill="none"><path fill="none" stroke="currentColor" stroke-width="2" d="M17 12C17 14.7614 14.7614 17 12 17C9.23858 17 7 14.7614 7 12C7 9.23858 9.23858 7 12 7C14.7614 7 17 9.23858 17 12Z"/><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" d="M12 21V22M12 2V3M3 12H2M22 12H21M5.63603 18.3635L4.92892 19.0706M19.0711 4.92848L18.364 5.63559M5.63601 5.63563L4.9289 4.92852M19.071 19.0707L18.3639 18.3636"/></symbol>
+  <symbol id="i-moon" viewBox="0 0 24 24" fill="none"><path fill="none" stroke="currentColor" stroke-width="2" d="M20.5387 14.8522C20.0408 14.9492 19.5263 15 19 15C14.5817 15 11 11.4183 11 7C11 5.54296 11.3194 4.17663 12 3C7.02944 3 3 7.02944 3 12C3 16.9706 7.02944 21 12 21C15.9737 21 19.3459 18.4248 20.5387 14.8522Z"/></symbol>
+  <symbol id="i-auto" viewBox="0 0 24 24" fill="none"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" d="M12 17V21M8 21H16M2 4H22V17H2V4Z"/></symbol>
+</svg>
+
 <main class="shell">
   <header>
-    <div class="brand"><span class="dot"></span><h1>Aether</h1><span class="pill" id="status">连接中</span></div>
-    <div class="repo mono" id="repo">-</div>
+    <div class="brand">
+      <span class="logo"><svg class="ico" aria-hidden="true"><use href="#i-sync"></use></svg></span>
+      <h1>Aether</h1>
+      <span class="dot" aria-hidden="true"></span>
+      <span class="pill" id="status">连接中</span>
+    </div>
+    <div class="tools">
+      <div class="seg" role="group" aria-label="配色方案">
+        <button type="button" data-theme-set="auto" title="跟随系统" aria-label="跟随系统配色" aria-pressed="true">
+          <svg class="ico" aria-hidden="true"><use href="#i-auto"></use></svg>
+        </button>
+        <button type="button" data-theme-set="light" title="浅色" aria-label="浅色主题" aria-pressed="false">
+          <svg class="ico" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <button type="button" data-theme-set="dark" title="深色" aria-label="深色主题" aria-pressed="false">
+          <svg class="ico" aria-hidden="true"><use href="#i-moon"></use></svg>
+        </button>
+      </div>
+      <div class="repo mono" id="repo">-</div>
+    </div>
   </header>
 
   <section class="hero">
@@ -353,28 +511,43 @@ const INDEX_HTML: &str = r##"<!doctype html>
       </div>
     </div>
     <div class="grid">
-      <div class="card"><span>策略</span><strong id="strategy">-</strong><em id="excluded"></em></div>
-      <div class="card"><span>待提交</span><strong id="pending">-</strong><em id="events"></em></div>
-      <div class="card"><span>上次同步</span><strong id="lastResult">-</strong><em id="lastMessage"></em></div>
-      <div class="card"><span>心跳</span><strong id="heartbeat">-</strong><em id="pid"></em></div>
+      <div class="card">
+        <span class="k"><svg class="ico" aria-hidden="true"><use href="#i-branch"></use></svg>策略</span>
+        <strong id="strategy">-</strong><em id="excluded"></em>
+      </div>
+      <div class="card">
+        <span class="k"><svg class="ico" aria-hidden="true"><use href="#i-commit"></use></svg>待提交</span>
+        <strong id="pending">-</strong><em id="events"></em>
+      </div>
+      <div class="card">
+        <span class="k"><svg class="ico" aria-hidden="true"><use href="#i-check"></use></svg>上次同步</span>
+        <strong id="lastResult">-</strong><em id="lastMessage"></em>
+      </div>
+      <div class="card">
+        <span class="k"><svg class="ico" aria-hidden="true"><use href="#i-heart"></use></svg>心跳</span>
+        <strong id="heartbeat">-</strong><em id="pid"></em>
+      </div>
     </div>
   </section>
 
-  <section class="flow" id="flow">
-    <div class="step" data-step="watching"><i></i>监听变动</div>
-    <div class="step" data-step="countdown"><i></i>倒计时</div>
-    <div class="step" data-step="syncing"><i></i>提交</div>
-    <div class="step" data-step="syncing"><i></i>推送</div>
+  <section class="flow">
+    <div class="step" data-step="watching"><svg class="ico" aria-hidden="true"><use href="#i-watch"></use></svg>监听变动</div>
+    <div class="step" data-step="countdown"><svg class="ico" aria-hidden="true"><use href="#i-clock"></use></svg>倒计时</div>
+    <div class="step" data-step="syncing"><svg class="ico" aria-hidden="true"><use href="#i-commit"></use></svg>提交</div>
+    <div class="step" data-step="syncing"><svg class="ico" aria-hidden="true"><use href="#i-push"></use></svg>推送</div>
   </section>
 
   <section class="strip" id="backupStrip">
-    <span class="k">上次备份</span>
+    <span class="k"><svg class="ico" aria-hidden="true"><use href="#i-push"></use></svg>上次备份</span>
     <strong id="bkCounts">尚无记录</strong>
     <span class="meta" id="bkMeta">运行 aether backup 后显示</span>
   </section>
 
   <footer>
-    <span class="mono" id="statePath">-</span>
+    <span class="path">
+      <svg class="ico" aria-hidden="true"><use href="#i-folder"></use></svg>
+      <span class="mono" id="statePath">-</span>
+    </span>
     <span id="updated">等待数据…</span>
   </footer>
 </main>
@@ -390,6 +563,22 @@ function fmt(sec){
   return h > 0 ? h + ':' + pad(m) + ':' + pad(s) : pad(m) + ':' + pad(s);
 }
 const LABEL = { starting: '启动中', watching: '监听中', countdown: '倒计时', syncing: '同步中', reminded: '已提醒', stopped: '已停止' };
+
+/* 主题按钮：只改 aria-pressed，实际着色全部交给 CSS 变量。 */
+const themeButtons = Array.prototype.slice.call(document.querySelectorAll('[data-theme-set]'));
+function paintThemeButtons(){
+  const current = window.__theme ? window.__theme.get() : 'auto';
+  themeButtons.forEach(function (node) {
+    node.setAttribute('aria-pressed', node.dataset.themeSet === current ? 'true' : 'false');
+  });
+}
+themeButtons.forEach(function (node) {
+  node.addEventListener('click', function () {
+    if (window.__theme) { window.__theme.set(node.dataset.themeSet); }
+    paintThemeButtons();
+  });
+});
+paintThemeButtons();
 
 function ago(ts){
   const sec = Math.max(0, Math.floor(Date.now() / 1000) - ts);
@@ -441,7 +630,8 @@ function paintCountdown(){
 }
 
 function render(data){
-  const st = data.state || {};  document.body.dataset.running = data.running ? 'on' : 'off';
+  const st = data.state || {};
+  document.body.dataset.running = data.running ? 'on' : 'off';
   el('status').textContent = data.running ? (LABEL[st.state] || st.state || '运行中') : '未运行';
   el('repo').textContent = st.repository || '（尚无状态文件）';
   el('repo').title = st.repository || '';
@@ -454,7 +644,8 @@ function render(data){
 
   const result = (st.lastSyncResult || '').toUpperCase();
   el('lastResult').textContent = result || '-';
-  el('lastResult').style.color = result === 'OK' ? 'var(--ok)' : (result === 'FAILED' || result === 'PARTIAL' ? 'var(--warn)' : '');
+  /* 用 class 而不是内联 style：颜色只能来自主题变量，暗色下才不会失配。 */
+  el('lastResult').className = result === 'OK' ? 'ok' : (result === 'FAILED' || result === 'PARTIAL' ? 'warn' : '');
   el('lastMessage').textContent = st.lastSyncMessage || '';
   el('lastMessage').title = st.lastSyncMessage || '';
 
@@ -593,7 +784,7 @@ mod tests {
 
     #[test]
     fn page_carries_no_external_assets() {
-        // 离线可用：不得出现 http(s) 外链脚本 / 样式。
+        // 离线可用：不得出现 http(s) 外链脚本 / 样式；图标全部内联。
         assert!(!INDEX_HTML.contains("src=\"http"));
         assert!(!INDEX_HTML.contains("href=\"http"));
         assert!(INDEX_HTML.contains("/api/state"));
@@ -607,5 +798,253 @@ mod tests {
         assert!(INDEX_HTML.contains("<small id=\"countLabel\">"));
         assert!(!INDEX_HTML.contains(".count small{"));
         assert!(INDEX_HTML.contains(".ring .label small{display:block"));
+    }
+
+    // ── 主题与图标：把「黑底黑字」变成可执行约束 ─────────────────────────
+    //
+    // 这类 bug 每次都是同一个成因：某个组件写死了颜色，暗色主题下与面板色撞车。
+    // 靠肉眼 review 拦不住（页面本身在浅色下完全正常），所以用下面这些断言兜住。
+
+    /// 取某个选择器后面的第一条声明块（`{` 到第一个 `}`）。
+    fn theme_block(selector: &str) -> String {
+        let start = INDEX_HTML
+            .find(selector)
+            .unwrap_or_else(|| panic!("样式里缺少变量块 {selector}"));
+        let rest = &INDEX_HTML[start..];
+        let open = rest.find('{').expect("变量块缺少 {");
+        let close = rest[open..].find('}').expect("变量块缺少 }");
+        rest[open + 1..open + close].to_string()
+    }
+
+    fn css_var(block: &str, name: &str) -> String {
+        for declaration in block.split(';') {
+            if let Some((key, value)) = declaration.split_once(':') {
+                if key.trim() == name {
+                    return value.trim().to_string();
+                }
+            }
+        }
+        panic!("变量块缺少 {name}");
+    }
+
+    fn channels(hex: &str) -> (f32, f32, f32) {
+        let hex = hex.trim().trim_start_matches('#');
+        assert_eq!(hex.len(), 6, "只支持 #rrggbb 颜色，实得 #{hex}");
+        let channel = |index: usize| {
+            let value = u8::from_str_radix(&hex[index..index + 2], 16).expect("不是合法十六进制颜色");
+            let value = value as f32 / 255.0;
+            if value <= 0.03928 {
+                value / 12.92
+            } else {
+                ((value + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        (channel(0), channel(2), channel(4))
+    }
+
+    fn luminance(hex: &str) -> f32 {
+        let (r, g, b) = channels(hex);
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn contrast(foreground: &str, background: &str) -> f32 {
+        let (a, b) = (luminance(foreground), luminance(background));
+        let (high, low) = if a > b { (a, b) } else { (b, a) };
+        (high + 0.05) / (low + 0.05)
+    }
+
+    const LIGHT: &str = ":root{";
+    const DARK: &str = "html[data-resolved=\"dark\"]{";
+
+    #[test]
+    fn light_theme_paints_dark_ink_on_light_surfaces() {
+        let block = theme_block(LIGHT);
+        let ink = css_var(&block, "--ink");
+        let panel = css_var(&block, "--panel");
+        let bg = css_var(&block, "--bg");
+
+        assert!(
+            luminance(&panel) > 0.75,
+            "浅色主题的 --panel 必须是浅底，实得 {panel}"
+        );
+        assert!(
+            luminance(&ink) < 0.14,
+            "浅色主题的 --ink 必须是深字，实得 {ink}"
+        );
+        assert!(
+            contrast(&ink, &panel) >= 12.0,
+            "浅色主题正文对比度不足：{ink} on {panel}"
+        );
+        assert!(contrast(&ink, &bg) >= 12.0, "浅色主题正文在页底上对比度不足");
+    }
+
+    #[test]
+    fn dark_theme_paints_light_ink_on_dark_surfaces() {
+        let block = theme_block(DARK);
+        let ink = css_var(&block, "--ink");
+        let panel = css_var(&block, "--panel");
+        let bg = css_var(&block, "--bg");
+
+        // 这两条就是「黑底黑字」的直接拦截：暗色面板必然很暗，
+        // 只要有人把 --ink 抄成深色（或把 --panel 抄成浅色）就会立刻失败。
+        assert!(
+            luminance(&panel) < 0.06,
+            "深色主题的 --panel 必须是深底，实得 {panel}"
+        );
+        assert!(
+            luminance(&ink) > 0.65,
+            "深色主题的 --ink 必须是浅字，实得 {ink}"
+        );
+        assert!(
+            contrast(&ink, &panel) >= 12.0,
+            "深色主题正文对比度不足：{ink} on {panel}"
+        );
+        assert!(contrast(&ink, &bg) >= 12.0, "深色主题正文在页底上对比度不足");
+    }
+
+    #[test]
+    fn both_themes_keep_secondary_text_legible() {
+        for (selector, name) in [(LIGHT, "浅色"), (DARK, "深色")] {
+            let block = theme_block(selector);
+            let panel = css_var(&block, "--panel");
+            let bg = css_var(&block, "--bg");
+            for key in ["--muted", "--ok", "--warn", "--bad"] {
+                let value = css_var(&block, key);
+                // 4.4 而不是 4.5：留一点余量给抗锯齿，但低于这个值小字已经发灰。
+                assert!(
+                    contrast(&value, &panel) >= 4.4,
+                    "{name}主题 {key}（{value}）在面板 {panel} 上对比度不足"
+                );
+                assert!(
+                    contrast(&value, &bg) >= 4.4,
+                    "{name}主题 {key}（{value}）在页底 {bg} 上对比度不足"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_literal_text_colors_outside_the_theme_blocks() {
+        // 元素一旦写死 color，就不会跟随主题；这是黑底黑字最常见的入口。
+        for chunk in INDEX_HTML.split([';', '{', '}']) {
+            let declaration = chunk.trim();
+            let Some(value) = declaration.strip_prefix("color:") else {
+                continue;
+            };
+            let value = value.trim();
+            let allowed = value.starts_with("var(--")
+                || value.eq_ignore_ascii_case("currentColor")
+                || value == "inherit";
+            assert!(
+                allowed,
+                "禁止写死文字颜色：`{declaration}`；请改用主题变量或 currentColor"
+            );
+        }
+    }
+
+    #[test]
+    fn no_literal_surface_colors() {
+        // 写死白底在深色主题里会变成刺眼的亮块，同时把主题文字色吞掉。
+        // 按声明扫描而不是全文匹配，注释里的反例说明才不会自己触发自己。
+        for chunk in INDEX_HTML.split([';', '{', '}']) {
+            let declaration = chunk.trim();
+            for prefix in ["background:", "background-color:"] {
+                let Some(value) = declaration.strip_prefix(prefix) else {
+                    continue;
+                };
+                let value = value.trim().to_ascii_lowercase();
+                assert!(
+                    !matches!(value.as_str(), "white" | "#fff" | "#ffffff"),
+                    "禁止写死面板底色：`{declaration}`；请用 var(--panel) / var(--bg)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_inline_icon_paints_with_current_color() {
+        // SVG 的默认填充是黑色，漏写 currentColor 会在深色主题里留下黑图标。
+        let mut symbols = 0;
+        for chunk in INDEX_HTML.split("<symbol").skip(1) {
+            let end = chunk.find("</symbol>").unwrap_or(chunk.len());
+            let symbol = &chunk[..end];
+            symbols += 1;
+            assert!(
+                symbol.contains("stroke=\"currentColor\"") || symbol.contains("fill=\"currentColor\""),
+                "图标没有跟随 currentColor：{}",
+                &symbol[..symbol.len().min(80)]
+            );
+            assert!(
+                symbol.contains("fill=\"none\""),
+                "图标缺少 fill=\"none\"，会被浏览器填成实心黑"
+            );
+        }
+        assert!(symbols >= 8, "内联图标数量异常：{symbols}");
+    }
+
+    #[test]
+    fn icon_viewbox_attribute_is_spelled_correctly() {
+        // tdesign-icons-svg 0.4.8 的发布产物里把属性写成了 `view-box`，
+        // 直接抄进来会丢失 viewBox，图标按 300×150 渲染并被裁切。
+        // 只看开标签：正文注释里会提到这个笔误，不能算命中。
+        for chunk in INDEX_HTML.split('<').skip(1) {
+            let tag = &chunk[..chunk.find('>').unwrap_or(0)];
+            if tag.starts_with("symbol") || tag.starts_with("svg") {
+                assert!(
+                    !tag.contains("view-box"),
+                    "viewBox 属性名写错了，抄自图标包时要修正：{tag}"
+                );
+            }
+        }
+        assert_eq!(
+            INDEX_HTML.matches("viewBox=\"0 0 24 24\"").count(),
+            INDEX_HTML.matches("<symbol").count(),
+            "每个 symbol 都应该有 viewBox=\"0 0 24 24\""
+        );
+    }
+
+    #[test]
+    fn page_uses_no_emoji() {
+        // 图标一律走内联 TDesign stroke 图标：emoji 是彩色字形，
+        // 不跟随 currentColor，在深色主题里既突兀又无法调色。
+        let found = INDEX_HTML.chars().find(|character| {
+            let code = *character as u32;
+            (0x1F000..=0x1FAFF).contains(&code)
+                || (0x2600..=0x27BF).contains(&code)
+                || (0x2B00..=0x2BFF).contains(&code)
+                || code == 0xFE0F
+        });
+        assert!(found.is_none(), "页面里出现了 emoji：{found:?}");
+    }
+
+    #[test]
+    fn theme_switch_covers_system_light_and_dark() {
+        for value in ["auto", "light", "dark"] {
+            assert!(
+                INDEX_HTML.contains(&format!("data-theme-set=\"{value}\"")),
+                "缺少 {value} 主题按钮"
+            );
+        }
+        assert!(INDEX_HTML.contains("prefers-color-scheme: dark"));
+        assert!(INDEX_HTML.contains("localStorage"));
+        assert!(INDEX_HTML.contains("aether-theme"));
+        assert!(INDEX_HTML.contains("data-resolved"));
+        // 禁用 JS 时也必须可读：静态默认是 light，且变量块存在。
+        assert!(INDEX_HTML.contains("data-resolved=\"light\""));
+    }
+
+    #[test]
+    fn color_scheme_follows_the_resolved_theme() {
+        // 不声明 color-scheme，滚动条与原生控件永远按系统主题画，
+        // 深色页面里会拖出一条白色滚动条。
+        assert!(INDEX_HTML.contains("color-scheme: light;"));
+        assert!(INDEX_HTML.contains("color-scheme: dark;"));
+    }
+
+    #[test]
+    fn active_step_tint_is_mixed_with_panel_not_transparent() {
+        // 与 transparent 混合会透出页底色，深色下比面板更黑，形成一块「黑洞」。
+        assert!(INDEX_HTML.contains("color-mix(in srgb,var(--accent) 12%,var(--panel))"));
+        assert!(!INDEX_HTML.contains("var(--accent) 8%,transparent"));
     }
 }

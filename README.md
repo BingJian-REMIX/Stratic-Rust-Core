@@ -130,8 +130,29 @@ aether ui --open                    # http://127.0.0.1:7878
 - 策略、排除项、待提交文件数、变更事件数、心跳、上次同步结果与消息
 - 流程指示：监听变动 → 倒计时 → 提交 → 推送
 - 底部「上次备份」一行：直接读 `~/.aether/last-backup.json`，显示上传 / 跳过 / 失败数、距今时间、远端目录、总字节、耗时；失败数 > 0 时标红。从来没有备份过就显示「尚无记录」
-- 深 / 浅色跟随系统 `prefers-color-scheme`，无外部字体、脚本、CDN，断网也能看
+- **三态配色**：跟随系统 / 浅色 / 深色，右上角切换，选择存 `localStorage`；系统切换时只有「跟随系统」会跟着变。也可用 `?theme=light|dark` 强制（不写回存储，方便截图与分享链接）
+- 图标全部内联 TDesign stroke 图标（MIT），没有 emoji、没有外部字体 / 脚本 / CDN，断网也能看
 - 面板与引擎**进程解耦**：读的是 `~/.aether/state.json`，引擎被强杀后页面会显示「未运行」
+
+### 配色只走变量（改样式前必读）
+
+页面所有颜色都来自 `:root` 与 `html[data-resolved="dark"]` 两个变量块。写死颜色必然在某个主题下翻车，最典型的就是**黑底黑字**：深色主题的 `--panel` 接近纯黑，此时残留一句 `color:#101620` 就会让整块文字读不出来；反之写死 `background:#fff` 则变成白底白字。
+
+这类问题在浅色下完全看不出来，所以用测试兜住（`src/ui.rs` 的 `tests`）：
+
+| 断言 | 拦截的问题 |
+| --- | --- |
+| `light_theme_paints_dark_ink_on_light_surfaces` / `dark_theme_paints_light_ink_on_dark_surfaces` | `--ink` 与 `--panel` 亮度没反过来、正文对比度 < 12:1 |
+| `both_themes_keep_secondary_text_legible` | `--muted` / `--ok` / `--warn` / `--bad` 在面板与页底上对比度 < 4.4:1 |
+| `no_literal_text_colors_outside_the_theme_blocks` | 组件里出现字面 `color:#xxx`（只允许 `var(--*)` / `currentColor` / `inherit`） |
+| `no_literal_surface_colors` | 写死 `background:#fff` / `white` |
+| `every_inline_icon_paints_with_current_color` | 内联 SVG 漏写 `stroke="currentColor"`，在深色下变成黑图标 |
+| `icon_viewbox_attribute_is_spelled_correctly` | 抄图标包时把 `viewBox` 写成 `view-box`，图标按 300×150 渲染 |
+| `page_uses_no_emoji` | 混入 emoji（彩色字形，不跟随 `currentColor`） |
+| `color_scheme_follows_the_resolved_theme` | 漏声明 `color-scheme`，深色页面里拖出白色滚动条 |
+
+> 另一个同类坑：分段控件的轨道与选中块必须是「深轨道 + 浅选中」。若轨道用 `--panel-soft`、选中用 `--panel`，深色主题下两者亮度会反过来，选中态看着像凹陷。所以单独有 `--sunken`。
+
 
 接口（可被未来的原生托盘直接复用）：
 
@@ -257,10 +278,11 @@ aether::alist::upload_to_alist(url, token, local_path, remote_dir) -> Result<Str
 | `src/alist.rs` | Alist `/api/fs/put` / `/api/fs/get` 阻塞请求、路径编码、响应判定、进度计数 |
 | `src/backup.rs` | 目录递归枚举、冲突策略、本地占用检测、断点接入、结构化 `BatchReport` |
 | `src/resume.rs` | 任务身份哈希、断点清单持久化与指纹失效、清单位置保护 |
-| `src/ui.rs` | 零依赖 HTTP 状态面板：`/` 单页看板、`/api/state` 快照、`/healthz`；`UiServer` 可嵌入式启动 |
+| `src/ui.rs` | 零依赖 HTTP 状态面板：`/` 单页看板（三态主题 + 内联 TDesign 图标）、`/api/state` 快照、`/healthz`；`UiServer` 可嵌入式启动 |
 | `tests/integration.rs` | 真实临时仓库 + bare remote 端到端测试 |
 | `tests/alist.rs` | 本地多请求 TCP mock server，验证 PUT/POST 请求形状、批量、排除、三策略与 CLI 退出码 |
 | `tests/ui.rs` | 真实 TCP 请求验证面板：首页 / JSON / 404 / 405 / 并发 / 无状态文件 / 心跳过期 |
+| `src/ui.rs` 内 `tests` | 配色与图标回归：两套主题的对比度、字面色拦截、`currentColor` 与 `viewBox` 拼写、无 emoji |
 
 ## 已知限制
 
