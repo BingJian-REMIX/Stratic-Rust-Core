@@ -1,8 +1,8 @@
 //! 用本地 TCP server 模拟 Alist `/api/fs/get` 与 `/api/fs/put`，验证真实 HTTP
 //! 请求形状与批量 / 冲突策略。不依赖外网，也不触碰任何真实网盘。
 
-use aether::alist::{encode_file_path, upload_to_alist};
-use aether::backup::{plan, plan_total};
+use stratic::alist::{encode_file_path, upload_to_alist};
+use stratic::backup::{plan, plan_total};
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -191,7 +191,7 @@ fn fixture_file(dir: &TempDir, name: &str, contents: &[u8]) -> PathBuf {
 
 fn cli(config: MockConfig, args: &[&str], extra: &[&str]) -> (std::process::Output, Vec<Captured>) {
     let server = MockAlist::spawn(config);
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_aether"));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_stratic"));
     command
         .args([
             "backup",
@@ -207,14 +207,14 @@ fn cli(config: MockConfig, args: &[&str], extra: &[&str]) -> (std::process::Outp
 }
 
 /// 同一个 mock server 上连续跑多次 CLI（URL 不变 = 同一个断点任务 key）。
-/// 通过 `AETHER_HOME` 把清单隔离到临时目录，绝不污染用户目录。
+/// 通过 `STRATIC_HOME` 把清单隔离到临时目录，绝不污染用户目录。
 fn run_cli_on(
     server: &MockAlist,
     args: &[&str],
     extra: &[&str],
     home: &std::path::Path,
 ) -> std::process::Output {
-    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_aether"));
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_stratic"));
     command
         .args([
             "backup",
@@ -225,7 +225,7 @@ fn run_cli_on(
         ])
         .args(args)
         .args(extra)
-        .env("AETHER_HOME", home);
+        .env("STRATIC_HOME", home);
     command.output().unwrap()
 }
 
@@ -249,7 +249,7 @@ fn puts(captured: &[Captured]) -> Vec<&Captured> {
 #[test]
 fn upload_sends_put_with_encoded_headers_and_raw_file_body() {
     let dir = TempDir::new().unwrap();
-    let file = fixture_file(&dir, "报告 1.txt", b"aether-alist-payload");
+    let file = fixture_file(&dir, "报告 1.txt", b"stratic-alist-payload");
     let server = MockAlist::spawn(MockConfig {
         requests: 1,
         ..Default::default()
@@ -276,9 +276,9 @@ fn upload_sends_put_with_encoded_headers_and_raw_file_body() {
     assert_eq!(file_path.matches('/').count(), 2, "path separators: {file_path}");
     assert_eq!(
         request.headers.get("content-length").map(String::as_str),
-        Some("20")
+        Some("21")
     );
-    assert_eq!(request.body, b"aether-alist-payload");
+    assert_eq!(request.body, b"stratic-alist-payload");
 }
 
 #[test]
@@ -366,7 +366,7 @@ fn backup_command_uploads_and_prints_success() {
 fn backup_rejects_msys_rewritten_remote_paths_before_sending() {
     let dir = TempDir::new().unwrap();
     let file = fixture_file(&dir, "a.txt", b"x");
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_aether"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_stratic"))
         .args(["backup", "--local"])
         .arg(&file)
         .args([
@@ -754,10 +754,10 @@ fn json_report_exposes_resumed_count_and_reason() {
 fn refuses_a_checkpoint_inside_the_backed_up_tree() {
     let dir = TempDir::new().unwrap();
     let root = two_file_tree(&dir);
-    let inside = root.join(".aether");
+    let inside = root.join(".stratic");
     fs::create_dir_all(&inside).unwrap();
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_aether"))
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_stratic"))
         .args(["backup", "--local"])
         .arg(&root)
         .args([
@@ -769,7 +769,7 @@ fn refuses_a_checkpoint_inside_the_backed_up_tree() {
             "t",
             "--resume",
         ])
-        .env("AETHER_HOME", &inside)
+        .env("STRATIC_HOME", &inside)
         .output()
         .unwrap();
 

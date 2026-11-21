@@ -1,8 +1,8 @@
-use aether::engine::Engine;
-use aether::git::GitClient;
-use aether::options::{Options, Strategy, COMMIT_MESSAGE, DEFAULT_EXCLUDES};
-use aether::state::{is_running, now, states, SharedState, State, StateStore};
-use aether::watcher::RepoWatcher;
+use stratic::engine::Engine;
+use stratic::git::GitClient;
+use stratic::options::{Options, Strategy, COMMIT_MESSAGE, DEFAULT_EXCLUDES};
+use stratic::state::{is_running, now, states, SharedState, State, StateStore};
+use stratic::watcher::RepoWatcher;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,9 +37,9 @@ impl Fixture {
             .unwrap();
 
         let git = GitClient::new(&work);
-        git.run(&["config", "user.email", "aether@test.local"])
+        git.run(&["config", "user.email", "stratic@test.local"])
             .unwrap();
-        git.run(&["config", "user.name", "Aether Test"])
+        git.run(&["config", "user.name", "Stratic Test"])
             .unwrap();
         git.run(&["remote", "add", "origin", &p(&bare)])
             .unwrap();
@@ -61,7 +61,7 @@ impl Fixture {
 
     fn state_home(&self) -> PathBuf {
         // Deliberately outside the watched tree.
-        self.work.parent().unwrap().join("aether-state")
+        self.work.parent().unwrap().join("stratic-state")
     }
 }
 
@@ -97,7 +97,7 @@ fn start_engine(
 
     let initial = State {
         pid: std::process::id(),
-        process_name: "aether".to_string(),
+        process_name: "stratic".to_string(),
         started_at: now(),
         heartbeat_at: now(),
         repository: p(&fixture.work),
@@ -221,7 +221,7 @@ fn excluded_directories_do_not_trigger_sync() {
     fs::write(fixture.work.join("bin/app.dll"), "x").unwrap();
     fs::create_dir_all(fixture.work.join("obj")).unwrap();
     fs::write(fixture.work.join("obj/app.o"), "x").unwrap();
-    fs::write(fixture.work.join(".git/AETHER_PROBE"), "x").unwrap();
+    fs::write(fixture.work.join(".git/STRATIC_PROBE"), "x").unwrap();
     thread::sleep(Duration::from_millis(1_500));
 
     assert_eq!(

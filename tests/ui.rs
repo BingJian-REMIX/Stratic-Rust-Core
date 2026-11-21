@@ -1,7 +1,7 @@
-//! `aether ui` 的真实 TCP 测试：不 mock HTTP，起服务后直接发请求。
+//! `stratic ui` 的真实 TCP 测试：不 mock HTTP，起服务后直接发请求。
 
-use aether::state::{now, states, State, StateStore};
-use aether::ui::UiServer;
+use stratic::state::{now, states, State, StateStore};
+use stratic::ui::UiServer;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
@@ -48,7 +48,7 @@ fn write_state(home: &TempDir, mutate: impl FnOnce(&mut State)) -> State {
     let store = StateStore::new(home.path());
     let mut state = State::default();
     state.pid = std::process::id();
-    state.process_name = "aether".into();
+    state.process_name = "stratic".into();
     state.repository = "D:/repo".into();
     state.strategy = "delay".into();
     state.delay = "10m".into();
@@ -67,7 +67,7 @@ fn serves_dashboard_html() {
 
     assert_eq!(response.status, 200);
     assert!(response.head.contains("text/html"), "{}", response.head);
-    assert!(response.body.contains("Aether"));
+    assert!(response.body.contains("Stratic"));
     assert!(response.body.contains("/api/state"));
     // 页面必须离线可用：不引外部字体 / 脚本。
     assert!(!response.body.contains("src=\"http"));

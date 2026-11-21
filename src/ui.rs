@@ -1,10 +1,10 @@
 //! 本地状态面板（TODO #4 的零依赖形态）。
 //!
 //! 不引入托盘 / GUI 框架：一个进程内 HTTP 服务 + 单页看板，把
-//! `~/.aether/state.json` 里已有的字段（策略、倒计时、待提交、上次同步结果）
+//! `~/.stratic/state.json` 里已有的字段（策略、倒计时、待提交、上次同步结果）
 //! 可视化出来。选择 HTTP 而不是原生窗口的理由：
 //!
-//! 1. 面板与 `aether start` 解耦，引擎被强杀后看板仍能显示「未运行」；
+//! 1. 面板与 `stratic start` 解耦，引擎被强杀后看板仍能显示「未运行」；
 //! 2. 不新增任何 crate，`std::net` 足够，windows-gnu 上不需要额外 C 工具链；
 //! 3. 页面本身可被浏览器、手机（局域网另说）或后续 tray 复用同一份 JSON。
 //!
@@ -60,7 +60,7 @@ struct Snapshot {
     /// 最近的一个倒计时。多仓库时环形进度只能表示一个截止时间，
     /// 由服务端挑出最近的那个，前端不用自己比较。
     next: Option<NextDeadline>,
-    /// 最近一次 `aether backup` 的摘要；从未备份过为 `null`。
+    /// 最近一次 `stratic backup` 的摘要；从未备份过为 `null`。
     last_backup: Option<BackupSummary>,
 }
 
@@ -283,14 +283,14 @@ fn write_response(stream: &mut TcpStream, status: &str, content_type: &str, body
     let _ = stream.flush();
 }
 
-/// 阻塞式入口：`aether ui` 用它。Ctrl+C 退出。
+/// 阻塞式入口：`stratic ui` 用它。Ctrl+C 退出。
 pub fn serve(home: PathBuf, port: u16, open_browser: bool) -> Result<(), String> {
     let state_path = StateStore::new(&home).path().display().to_string();
     let server = UiServer::start(home, port)?;
     let url = server.url();
-    println!("[aether] ui       {url}");
-    println!("[aether] state    {state_path}");
-    println!("[aether] hint     Ctrl+C to stop");
+    println!("[stratic] ui       {url}");
+    println!("[stratic] state    {state_path}");
+    println!("[stratic] hint     Ctrl+C to stop");
     if open_browser {
         open_in_browser(&url);
     }
@@ -304,7 +304,7 @@ pub fn serve(home: PathBuf, port: u16, open_browser: bool) -> Result<(), String>
         thread::sleep(Duration::from_millis(120));
     }
     server.stop();
-    println!("[aether] ui stopped");
+    println!("[stratic] ui stopped");
     Ok(())
 }
 
@@ -317,8 +317,8 @@ fn open_in_browser(url: &str) {
     let (program, args): (&str, Vec<&str>) = ("xdg-open", vec![url]);
 
     match std::process::Command::new(program).args(args).spawn() {
-        Ok(_) => println!("[aether] opened   default browser"),
-        Err(error) => eprintln!("[aether] warning: cannot open browser: {error}"),
+        Ok(_) => println!("[stratic] opened   default browser"),
+        Err(error) => eprintln!("[stratic] warning: cannot open browser: {error}"),
     }
 }
 
@@ -327,7 +327,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Aether · 同步状态</title>
+<title>Stratic · 同步状态</title>
 <script>
 /* 主题必须在首帧之前定下来，否则深色用户会看到一次白闪。
    data-resolved 是 CSS 唯一的着色依据：auto 时由 matchMedia 折算成 light / dark。
@@ -338,7 +338,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
   var choice = 'auto';
   try {
     var fromUrl = new URLSearchParams(window.location.search).get('theme');
-    choice = fromUrl || localStorage.getItem('aether-theme') || 'auto';
+    choice = fromUrl || localStorage.getItem('stratic-theme') || 'auto';
   } catch (error) { /* 隐私模式下 localStorage 会抛异常，退回 auto */ }
   if (choice !== 'light' && choice !== 'dark') { choice = 'auto'; }
 
@@ -352,7 +352,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
     get: function () { return choice; },
     set: function (next) {
       choice = (next === 'light' || next === 'dark') ? next : 'auto';
-      try { localStorage.setItem('aether-theme', choice); } catch (error) {}
+      try { localStorage.setItem('stratic-theme', choice); } catch (error) {}
       resolve();
     }
   };
@@ -546,7 +546,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
   <header>
     <div class="brand">
       <span class="logo"><svg class="ico" aria-hidden="true"><use href="#i-sync"></use></svg></span>
-      <h1>Aether</h1>
+      <h1>Stratic</h1>
       <span class="dot" aria-hidden="true"></span>
       <span class="pill" id="status">连接中</span>
     </div>
@@ -615,7 +615,7 @@ const INDEX_HTML: &str = r##"<!doctype html>
   <section class="strip" id="backupStrip">
     <span class="k"><svg class="ico" aria-hidden="true"><use href="#i-push"></use></svg>上次备份</span>
     <strong id="bkCounts">尚无记录</strong>
-    <span class="meta" id="bkMeta">运行 aether backup 后显示</span>
+    <span class="meta" id="bkMeta">运行 stratic backup 后显示</span>
   </section>
 
   <footer>
@@ -673,7 +673,7 @@ function paintBackup(bk){
   if (!bk) {
     counts.textContent = '尚无记录';
     counts.className = '';
-    el('bkMeta').textContent = '运行 aether backup 后显示';
+    el('bkMeta').textContent = '运行 stratic backup 后显示';
     el('bkMeta').title = '';
     return;
   }
@@ -1172,7 +1172,7 @@ mod tests {
         }
         assert!(INDEX_HTML.contains("prefers-color-scheme: dark"));
         assert!(INDEX_HTML.contains("localStorage"));
-        assert!(INDEX_HTML.contains("aether-theme"));
+        assert!(INDEX_HTML.contains("stratic-theme"));
         assert!(INDEX_HTML.contains("data-resolved"));
         // 禁用 JS 时也必须可读：静态默认是 light，且变量块存在。
         assert!(INDEX_HTML.contains("data-resolved=\"light\""));
@@ -1198,8 +1198,8 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let store = StateStore::new(dir.path());
         let first = RepoState {
-            path: "D:/src/aether".into(),
-            name: "aether".into(),
+            path: "D:/src/stratic".into(),
+            name: "stratic".into(),
             strategy: "delay".into(),
             delay: "10m".into(),
             state: states::COUNTDOWN.into(),

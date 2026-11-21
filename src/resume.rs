@@ -1,4 +1,4 @@
-//! 任务级断点续传：把已成功上传的文件清单持久化到 `~/.aether/backups/`。
+//! 任务级断点续传：把已成功上传的文件清单持久化到 `~/.stratic/backups/`。
 //!
 //! Alist `/api/fs/put` 是整文件 PUT，官方 API 没有 Range / 分片合并接口；
 //! `Content-Range` 只存在于第三方 OpenList_Chunk fork，服务端 Chunker 驱动
@@ -7,7 +7,7 @@
 //! 未完成 / 已失效的项。
 //!
 //! 清单绝不能放进被备份（或被调用方监听）的目录树，否则写入会自我触发同步；
-//! 默认放 `USERPROFILE/.aether`，可用 `AETHER_HOME` 覆盖。
+//! 默认放 `USERPROFILE/.stratic`，可用 `STRATIC_HOME` 覆盖。
 
 use crate::state;
 use serde::{Deserialize, Serialize};
@@ -79,7 +79,7 @@ pub fn manifest_path(home: &Path, spec: JobSpec<'_>) -> PathBuf {
 
 /// 拒绝把清单放进被备份的**目录树**（会触发 watcher 自我循环）。
 ///
-/// 只对目录模式生效：单文件模式下 `~/.aether` 位于文件父目录内是正常情况
+/// 只对目录模式生效：单文件模式下 `~/.stratic` 位于文件父目录内是正常情况
 /// （例如备份 `~/report.pdf`），写清单不会改动被备份文件本身。
 pub fn ensure_outside_tree(home: &Path, local: &Path) -> Result<(), String> {
     if !local.is_dir() {
@@ -92,7 +92,7 @@ pub fn ensure_outside_tree(home: &Path, local: &Path) -> Result<(), String> {
     if home_abs == tree_abs || home_abs.starts_with(&tree_abs) {
         return Err(format!(
             "resume manifest ({}) would be inside the backed-up tree ({}); \
-             set AETHER_HOME to a directory outside it",
+             set STRATIC_HOME to a directory outside it",
             home_abs.display(),
             tree_abs.display()
         ));
@@ -241,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_is_under_aether_home_and_not_in_the_tree() {
+    fn manifest_is_under_stratic_home_and_not_in_the_tree() {
         let home = TempDir::new().unwrap();
         let path = manifest_path(home.path(), spec("https://a", "/backup", "D:/repo"));
         assert!(path.starts_with(home.path().join("backups")));
@@ -253,24 +253,24 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let project = dir.path().join("project");
         fs::create_dir_all(&project).unwrap();
-        let inside = project.join(".aether");
+        let inside = project.join(".stratic");
         fs::create_dir_all(&inside).unwrap();
 
         let error = ensure_outside_tree(&inside, &project).unwrap_err();
         assert!(error.contains("inside the backed-up tree"), "{error}");
-        assert!(error.contains("AETHER_HOME"), "{error}");
+        assert!(error.contains("STRATIC_HOME"), "{error}");
         assert!(ensure_outside_tree(dir.path(), &project).is_ok());
     }
 
     #[test]
     fn single_file_backup_may_live_next_to_the_manifest() {
         let dir = TempDir::new().unwrap();
-        let home = dir.path().join(".aether");
+        let home = dir.path().join(".stratic");
         fs::create_dir_all(&home).unwrap();
         let file = dir.path().join("report.pdf");
         fs::write(&file, b"x").unwrap();
 
-        // 备份 ~/report.pdf 时清单位于 ~/.aether，二者同父目录但互不影响。
+        // 备份 ~/report.pdf 时清单位于 ~/.stratic，二者同父目录但互不影响。
         assert!(ensure_outside_tree(&home, &file).is_ok());
     }
 

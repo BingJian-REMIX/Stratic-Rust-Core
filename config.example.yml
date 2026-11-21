@@ -1,9 +1,9 @@
-# Aether 多仓库配置示例。
-# 复制到 ~/.aether/config.yml 后按需修改；同目录下也认 config.yaml / config.toml。
-# 没有这个文件时 `aether start` 保持 CLI 单目录模式，行为与以前完全一样。
+# Stratic 多仓库配置示例。
+# 复制到 ~/.stratic/config.yml 后按需修改；同目录下也认 config.yaml / config.toml。
+# 没有这个文件时 `stratic start` 保持 CLI 单目录模式，行为与以前完全一样。
 repositories:
   # 主力仓库：改动后等 10 分钟静默再提交，跳过构建产物。
-  - path: D:/src/aether
+  - path: D:/src/stratic
     strategy: delay
     delay_time: 10m
     exclude_dirs: [target, node_modules, dist]

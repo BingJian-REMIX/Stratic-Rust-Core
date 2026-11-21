@@ -4,7 +4,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
-pub const COMMIT_MESSAGE: &str = "Aether Auto-Sync";
+pub const COMMIT_MESSAGE: &str = "Stratic Auto-Sync";
 pub const DEFAULT_EXCLUDES: [&str; 3] = [".git", "bin", "obj"];
 pub const DEFAULT_DELAY: &str = "10m";
 

@@ -71,7 +71,7 @@ impl BatchReport {
     }
 }
 
-/// 最近一次备份的摘要，`aether backup` 结束时落盘，供 `aether ui` 展示。
+/// 最近一次备份的摘要，`stratic backup` 结束时落盘，供 `stratic ui` 展示。
 ///
 /// 单独一个文件而不是塞进 `state.json`：备份是独立命令，可能和 `start`
 /// 的引擎进程同时存在，写同一份状态会互相覆盖（引擎每 5s 心跳写一次）。
@@ -445,7 +445,7 @@ pub fn run_backup(
                 if let Err(error) =
                     store.record(&file.remote, ResumeEntry::new(&result.remote, size, modified))
                 {
-                    eprintln!("[aether] warning: resume checkpoint not saved: {error}");
+                    eprintln!("[stratic] warning: resume checkpoint not saved: {error}");
                 }
             }
         }
@@ -457,7 +457,7 @@ pub fn run_backup(
     if report.ok() {
         if let Some(store) = resume_store.as_deref() {
             if let Err(error) = store.clear() {
-                eprintln!("[aether] warning: cannot clear resume manifest: {error}");
+                eprintln!("[stratic] warning: cannot clear resume manifest: {error}");
             }
         }
     }

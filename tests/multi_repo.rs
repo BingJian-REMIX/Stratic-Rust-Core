@@ -1,9 +1,9 @@
-//! 端到端：真正拉起 `aether start`，验证配置文件驱动的多仓库同步。
+//! 端到端：真正拉起 `stratic start`，验证配置文件驱动的多仓库同步。
 //!
 //! 这里刻意不 mock 任何东西——配置解析、git 解析仓库根、每仓独立策略、
 //! 状态文件聚合、真实推送，全部走一遍。慢，但这是「多仓」唯一值得信的证据。
 
-use aether::state::{is_running, StateStore};
+use stratic::state::{is_running, StateStore};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -35,8 +35,8 @@ fn repo(root: &Path, name: &str) -> PathBuf {
     fs::create_dir_all(&work).unwrap();
     git(root, &["init", "-b", "main", &p(&work)]);
     git(root, &["init", "--bare", "-b", "main", &p(&bare)]);
-    git(&work, &["config", "user.email", "aether@test.local"]);
-    git(&work, &["config", "user.name", "Aether Test"]);
+    git(&work, &["config", "user.email", "stratic@test.local"]);
+    git(&work, &["config", "user.name", "Stratic Test"]);
     git(&work, &["remote", "add", "origin", &p(&bare)]);
     fs::write(work.join("README.md"), "seed\n").unwrap();
     git(&work, &["add", "."]);
@@ -65,21 +65,21 @@ impl Drop for ChildGuard {
     }
 }
 
-fn spawn_aether(home: &Path, cwd: &Path, args: &[&str]) -> ChildGuard {
-    let log = fs::File::create(cwd.join("aether.log")).unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_aether"))
+fn spawn_stratic(home: &Path, cwd: &Path, args: &[&str]) -> ChildGuard {
+    let log = fs::File::create(cwd.join("stratic.log")).unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_stratic"))
         .args(args)
         .current_dir(cwd)
-        .env("AETHER_HOME", home)
+        .env("STRATIC_HOME", home)
         .stdout(Stdio::from(log.try_clone().unwrap()))
         .stderr(Stdio::from(log))
         .spawn()
-        .expect("spawn aether");
+        .expect("spawn stratic");
     ChildGuard(child)
 }
 
 fn diagnostics(cwd: &Path) -> String {
-    fs::read_to_string(cwd.join("aether.log")).unwrap_or_default()
+    fs::read_to_string(cwd.join("stratic.log")).unwrap_or_default()
 }
 
 fn wait_until(
@@ -87,8 +87,8 @@ fn wait_until(
     cwd: &Path,
     timeout: Duration,
     what: &str,
-    predicate: impl Fn(&aether::state::State) -> bool,
-) -> aether::state::State {
+    predicate: impl Fn(&stratic::state::State) -> bool,
+) -> stratic::state::State {
     let store = StateStore::new(home);
     let deadline = Instant::now() + timeout;
     loop {
@@ -99,7 +99,7 @@ fn wait_until(
         }
         if Instant::now() >= deadline {
             panic!(
-                "timed out waiting for {what}\nstate: {:?}\n--- aether log ---\n{}",
+                "timed out waiting for {what}\nstate: {:?}\n--- stratic log ---\n{}",
                 store.load(),
                 diagnostics(cwd)
             );
@@ -133,7 +133,7 @@ fn config_file_drives_independent_sync_per_repository() {
     )
     .unwrap();
 
-    let _child = spawn_aether(&home, root, &["start"]);
+    let _child = spawn_stratic(&home, root, &["start"]);
 
     let state = wait_until(&home, root, Duration::from_secs(30), "both repos watching", |state| {
         state.repositories.len() == 2
@@ -185,7 +185,7 @@ fn cli_single_repo_mode_still_works_without_a_config_file() {
     fs::create_dir_all(&home).unwrap();
     let solo = repo(root, "solo");
 
-    let _child = spawn_aether(
+    let _child = spawn_stratic(
         &home,
         root,
         &["start", "--path", &p(&solo), "--delay", "1s"],
@@ -219,10 +219,10 @@ fn missing_config_file_fails_fast() {
     let home = dir.path().join("home");
     fs::create_dir_all(&home).unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_aether"))
+    let output = Command::new(env!("CARGO_BIN_EXE_stratic"))
         .args(["start", "--config", "nope.yml"])
         .current_dir(dir.path())
-        .env("AETHER_HOME", &home)
+        .env("STRATIC_HOME", &home)
         .output()
         .unwrap();
 
@@ -246,10 +246,10 @@ fn invalid_config_names_the_offending_field() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_aether"))
+    let output = Command::new(env!("CARGO_BIN_EXE_stratic"))
         .args(["start"])
         .current_dir(dir.path())
-        .env("AETHER_HOME", &home)
+        .env("STRATIC_HOME", &home)
         .output()
         .unwrap();
 
@@ -271,10 +271,10 @@ fn bad_repository_path_does_not_leave_a_starting_state() {
     )
     .unwrap();
 
-    let output = Command::new(env!("CARGO_BIN_EXE_aether"))
+    let output = Command::new(env!("CARGO_BIN_EXE_stratic"))
         .args(["start"])
         .current_dir(dir.path())
-        .env("AETHER_HOME", &home)
+        .env("STRATIC_HOME", &home)
         .output()
         .unwrap();
 

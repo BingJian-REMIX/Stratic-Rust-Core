@@ -138,7 +138,7 @@ fn put(
 ) -> Result<String, String> {
     let base = alist_url.trim().trim_end_matches('/');
     if base.is_empty() {
-        return Err("Alist URL is empty (set AETHER_ALIST_URL or pass --url)".to_string());
+        return Err("Alist URL is empty (set STRATIC_ALIST_URL or pass --url)".to_string());
     }
     let url = format!("{base}/api/fs/put");
     let encoded = encode_file_path(&remote_path);

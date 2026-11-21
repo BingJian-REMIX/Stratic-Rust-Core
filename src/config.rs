@@ -1,6 +1,6 @@
-//! 多仓库配置：`~/.aether/config.yml`（也认 `.yaml` / `.toml`）。
+//! 多仓库配置：`~/.stratic/config.yml`（也认 `.yaml` / `.toml`）。
 //!
-//! 没有配置文件时 `aether start` 保持原先的 CLI 单目录行为；一旦存在，就以文件
+//! 没有配置文件时 `stratic start` 保持原先的 CLI 单目录行为；一旦存在，就以文件
 //! 里的 `repositories` 数组为准，每个仓库独立持有 `strategy` / `delay_time` /
 //! `exclude_dirs`，并可额外指定 `branch` / `remote` / `commit_message` 以及
 //! 基于正则的 `include_patterns` / `exclude_patterns`。
@@ -14,7 +14,7 @@
 //!   exclude_dirs: [target, node_modules]
 //!
 //! repositories:
-//!   - path: D:/src/aether
+//!   - path: D:/src/stratic
 //!     strategy: delay
 //!     delay_time: 30s
 //!     exclude_dirs: [target]
@@ -347,7 +347,7 @@ mod tests {
             "config.yml",
             r#"
 repositories:
-  - path: D:/src/aether
+  - path: D:/src/stratic
     strategy: delay
     delay_time: 30s
     exclude_dirs: [target, node_modules]
@@ -381,7 +381,7 @@ repositories:
             "config.toml",
             r#"
 [[repositories]]
-path = "/tmp/aether"
+path = "/tmp/stratic"
 strategy = "delay"
 delay_time = "90s"
 exclude_dirs = ["dist"]

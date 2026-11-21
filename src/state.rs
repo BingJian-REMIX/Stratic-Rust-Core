@@ -53,11 +53,11 @@ pub fn remaining(timestamp: u64) -> String {
     }
 }
 
-/// Snapshot consumed by `aether status`. Stored outside the watched tree on purpose:
+/// Snapshot consumed by `stratic status`. Stored outside the watched tree on purpose:
 /// writing the state file inside the repo would trigger the watcher forever.
 ///
 /// 多仓库之后顶层的扁平字段是 `repositories` 的**聚合视图**（单仓时与之逐字段相等），
-/// 因此旧版本的读取方（`aether status`、看板、外部脚本）不需要改就能继续用。
+/// 因此旧版本的读取方（`stratic status`、看板、外部脚本）不需要改就能继续用。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct State {
@@ -218,16 +218,48 @@ pub fn user_home() -> Option<PathBuf> {
     }
 }
 
+/// 旧名遗留：改名后仍认 `AETHER_HOME` / `~/.aether`，迁移期不打断既有配置。
+const LEGACY_HOME_ENV: &str = "AETHER_HOME";
+const HOME_DIR: &str = ".stratic";
+const LEGACY_HOME_DIR: &str = ".aether";
+
+fn non_empty_env(name: &str) -> Option<PathBuf> {
+    match std::env::var(name) {
+        Ok(value) if !value.trim().is_empty() => Some(PathBuf::from(value)),
+        _ => None,
+    }
+}
+
+fn warn_legacy(source: &str) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        eprintln!("[stratic] warning: using legacy {source}; migrate to STRATIC_HOME or ~/.stratic");
+    });
+}
+
+/// 配置 / 状态目录。优先级：`STRATIC_HOME` → `AETHER_HOME`（旧名，告警）
+/// → `~/.stratic` → `~/.aether`（旧目录，仅当新目录尚未创建，告警）。
 pub fn default_home() -> PathBuf {
-    if let Ok(custom) = std::env::var("AETHER_HOME") {
-        if !custom.trim().is_empty() {
-            return PathBuf::from(custom);
-        }
+    if let Some(dir) = non_empty_env("STRATIC_HOME") {
+        return dir;
     }
-    match user_home() {
-        Some(home) => home.join(".aether"),
-        None => PathBuf::from(".aether"),
+    if let Some(dir) = non_empty_env(LEGACY_HOME_ENV) {
+        warn_legacy("AETHER_HOME");
+        return dir;
     }
+    let Some(home) = user_home() else {
+        return PathBuf::from(HOME_DIR);
+    };
+    let current = home.join(HOME_DIR);
+    if current.exists() {
+        return current;
+    }
+    let legacy = home.join(LEGACY_HOME_DIR);
+    if legacy.is_dir() {
+        warn_legacy("~/.aether");
+        return legacy;
+    }
+    current
 }
 
 pub struct StateStore {
@@ -316,7 +348,7 @@ impl SharedState {
         let Some(repo) = guard.repositories.get_mut(slot) else {
             // 槽位对不上说明启动时少登记了仓库；宁可丢一次更新也不要 panic
             // 带走整个工作线程。
-            eprintln!("[aether] warning: state has no repository slot {slot}; update dropped");
+            eprintln!("[stratic] warning: state has no repository slot {slot}; update dropped");
             return;
         };
         change(repo);
@@ -327,7 +359,7 @@ impl SharedState {
 
     fn save(&self, state: &State) {
         if let Err(error) = self.store.save(state) {
-            eprintln!("[aether] warning: state write failed: {error}");
+            eprintln!("[stratic] warning: state write failed: {error}");
         }
     }
 
@@ -419,7 +451,7 @@ mod tests {
 
     #[test]
     fn single_repo_keeps_the_flat_view_identical() {
-        let mut repo = repo("D:/src/aether", states::COUNTDOWN);
+        let mut repo = repo("D:/src/stratic", states::COUNTDOWN);
         repo.strategy = "immediate".into();
         repo.delay = "2s".into();
         repo.excluded = vec![".git".into(), "target".into()];
@@ -434,7 +466,7 @@ mod tests {
         };
         aggregate(&mut state);
 
-        assert_eq!(state.repository, "D:/src/aether");
+        assert_eq!(state.repository, "D:/src/stratic");
         assert_eq!(state.strategy, "immediate");
         assert_eq!(state.delay, "2s");
         assert_eq!(state.excluded, [".git", "target"]);
@@ -445,7 +477,7 @@ mod tests {
 
     #[test]
     fn multi_repo_aggregates_nearest_deadline_and_latest_result() {
-        let mut busy = repo("D:/src/aether", states::COUNTDOWN);
+        let mut busy = repo("D:/src/stratic", states::COUNTDOWN);
         busy.events_seen = 5;
         busy.pending_changes = 2;
         busy.next_sync_at = now() + 300;
@@ -480,7 +512,7 @@ mod tests {
     #[test]
     fn update_repo_only_touches_its_own_slot() {
         let dir = TempDir::new().unwrap();
-        let mut first = repo("D:/src/aether", states::WATCHING);
+        let mut first = repo("D:/src/stratic", states::WATCHING);
         first.pending_changes = 1;
         let mut second = repo("D:/src/blog", states::WATCHING);
         second.pending_changes = 9;
@@ -509,7 +541,7 @@ mod tests {
     fn unknown_slot_is_reported_without_panicking() {
         let dir = TempDir::new().unwrap();
         let state = State {
-            repositories: vec![repo("D:/src/aether", states::WATCHING)],
+            repositories: vec![repo("D:/src/stratic", states::WATCHING)],
             ..Default::default()
         };
         let shared = SharedState::new(state, StateStore::new(dir.path()));
@@ -526,10 +558,10 @@ mod tests {
             &path,
             r#"{
               "pid": 9,
-              "processName": "aether",
+              "processName": "stratic",
               "startedAt": 100,
               "heartbeatAt": 200,
-              "repository": "D:/src/aether",
+              "repository": "D:/src/stratic",
               "strategy": "delay",
               "delay": "10m",
               "excluded": [".git", "bin", "obj"],
@@ -554,8 +586,8 @@ mod tests {
 
     #[test]
     fn repo_names_fall_back_to_the_last_segment() {
-        assert_eq!(repo_name("D:/src/aether/"), "aether");
+        assert_eq!(repo_name("D:/src/stratic/"), "stratic");
         assert_eq!(repo_name("D:\\src\\blog"), "blog");
-        assert_eq!(repo_name("aether"), "aether");
+        assert_eq!(repo_name("stratic"), "stratic");
     }
 }

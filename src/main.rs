@@ -1,18 +1,18 @@
-use aether::alist;
-use aether::backup::{self, BackupOptions, ConflictPolicy, Outcome};
-use aether::config::{self, RepoConfig};
-use aether::engine::{log_line, Engine};
-use aether::git::GitClient;
-use aether::options::{
+use stratic::alist;
+use stratic::backup::{self, BackupOptions, ConflictPolicy, Outcome};
+use stratic::config::{self, RepoConfig};
+use stratic::engine::{log_line, Engine};
+use stratic::git::GitClient;
+use stratic::options::{
     format_duration, parse_duration, COMMIT_MESSAGE, Options, Strategy, DEFAULT_DELAY,
     DEFAULT_EXCLUDES,
 };
-use aether::resume::{self, ResumeStore};
-use aether::state::{
+use stratic::resume::{self, ResumeStore};
+use stratic::state::{
     ago, default_home, is_running, now, remaining, states, RepoState, SharedState, State, StateStore,
 };
-use aether::ui;
-use aether::watcher::RepoWatcher;
+use stratic::ui;
+use stratic::watcher::RepoWatcher;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -24,7 +24,7 @@ use std::thread;
 use std::time::Duration;
 
 #[derive(Parser)]
-#[command(name = "aether", version, about = "Cross-platform Git auto-sync engine")]
+#[command(name = "stratic", version, about = "Cross-platform Git auto-sync engine")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -35,7 +35,7 @@ enum Command {
     /// Start watching the repository (foreground; Ctrl+C to stop)
     ///
     /// 没有配置文件时是单目录模式，参数和以前一样；一旦检测到
-    /// `~/.aether/config.yml`（或 .yaml / .toml），就以文件里的仓库列表为准，
+    /// `~/.stratic/config.yml`（或 .yaml / .toml），就以文件里的仓库列表为准，
     /// 每个仓库独立使用自己的策略与延时。
     Start {
         /// immediate | delay | never
@@ -47,7 +47,7 @@ enum Command {
         /// Repository path; passing it explicitly disables the config file
         #[arg(long)]
         path: Option<PathBuf>,
-        /// Config file to load; defaults to the first of ~/.aether/config.{yml,yaml,toml}
+        /// Config file to load; defaults to the first of ~/.stratic/config.{yml,yaml,toml}
         #[arg(long, value_name = "FILE")]
         config: Option<PathBuf>,
     },
@@ -80,10 +80,10 @@ enum Command {
         /// Alist remote directory, e.g. /backup
         #[arg(long, value_name = "DIR")]
         remote: String,
-        /// Alist site root; overrides AETHER_ALIST_URL / ALIST_URL
+        /// Alist site root; overrides STRATIC_ALIST_URL / ALIST_URL
         #[arg(long, value_name = "URL")]
         url: Option<String>,
-        /// Alist access token; overrides AETHER_ALIST_TOKEN / ALIST_TOKEN
+        /// Alist access token; overrides STRATIC_ALIST_TOKEN / ALIST_TOKEN
         #[arg(long, value_name = "TOKEN")]
         token: Option<String>,
         /// What to do when the cloud copy differs from the local file
@@ -92,7 +92,7 @@ enum Command {
         /// Emit the structured batch report as JSON (for scripts / future UI)
         #[arg(long)]
         json: bool,
-        /// Resume an interrupted batch from ~/.aether/backups (task-level checkpoint)
+        /// Resume an interrupted batch from ~/.stratic/backups (task-level checkpoint)
         #[arg(long)]
         resume: bool,
         /// Discard this job's checkpoint first, then run a full batch
@@ -204,7 +204,7 @@ fn start(args: StartArgs) -> i32 {
             if let Some(existing) = StateStore::from_default_home().load() {
                 if is_running(&existing) {
                     eprintln!(
-                        "error: Aether is already running (PID {}) on {}.",
+                        "error: Stratic is already running (PID {}) on {}.",
                         existing.pid, existing.repository
                     );
                     eprintln!("Stop that instance before starting a new one.");
@@ -238,7 +238,7 @@ fn start(args: StartArgs) -> i32 {
 
         let initial = State {
             pid: std::process::id(),
-            process_name: "aether".to_string(),
+            process_name: "stratic".to_string(),
             started_at: now(),
             heartbeat_at: now(),
             config_path: config_path
@@ -261,17 +261,17 @@ fn start(args: StartArgs) -> i32 {
         };
         let shared = SharedState::new(initial, StateStore::from_default_home());
         log_line(
-            "aether",
+            "stratic",
             &format!("state file: {}", shared.store_path().display()),
         );
 
         match &config_path {
             Some(path) => log_line(
-                "aether",
+                "stratic",
                 &format!("config {} ({} repositories)", path.display(), planned.len()),
             ),
             None => log_line(
-                "aether",
+                "stratic",
                 &format!(
                     "config none: CLI single-repo mode; create {} for multi-repo",
                     home.join("config.yml").display()
@@ -328,7 +328,7 @@ fn start(args: StartArgs) -> i32 {
 
         // Ctrl+C 优先于 reload 退出；仅在配置确实变化且未收到关停信号时重建。
         if reload.load(Ordering::Relaxed) && !shutdown.load(Ordering::Relaxed) {
-            log_line("aether", "configuration changed; reloading repositories");
+            log_line("stratic", "configuration changed; reloading repositories");
             continue;
         }
         return code;
@@ -358,7 +358,7 @@ fn spin_config_watchdog(
             }
             let current = std::fs::read_to_string(&path).ok();
             if current != baseline {
-                log_line("aether", &format!("config {} changed", path.display()));
+                log_line("stratic", &format!("config {} changed", path.display()));
                 reload.store(true, Ordering::Relaxed);
                 stop.store(true, Ordering::Relaxed);
                 break;
@@ -376,7 +376,7 @@ fn plan_repositories(
     if let Some(path) = &args.path {
         if let Some(ignored) = &found {
             log_line(
-                "aether",
+                "stratic",
                 &format!("--path overrides config {}", ignored.display()),
             );
         }
@@ -531,18 +531,18 @@ fn backup(
     use_resume: bool,
     reset_resume: bool,
 ) -> i32 {
-    let alist_url = match url.or_else(|| env_first(&["AETHER_ALIST_URL", "ALIST_URL"])) {
+    let alist_url = match url.or_else(|| env_first(&["STRATIC_ALIST_URL", "AETHER_ALIST_URL", "ALIST_URL"])) {
         Some(value) => value.trim().to_string(),
         None => {
-            eprintln!("error: Alist URL is missing; pass --url or set AETHER_ALIST_URL");
+            eprintln!("error: Alist URL is missing; pass --url or set STRATIC_ALIST_URL");
             return 2;
         }
     };
     let token = token
-        .or_else(|| env_first(&["AETHER_ALIST_TOKEN", "ALIST_TOKEN"]))
+        .or_else(|| env_first(&["STRATIC_ALIST_TOKEN", "AETHER_ALIST_TOKEN", "ALIST_TOKEN"]))
         .unwrap_or_default();
     if token.is_empty() && !as_json {
-        eprintln!("[aether] warning: no Alist token; attempting anonymous upload");
+        eprintln!("[stratic] warning: no Alist token; attempting anonymous upload");
     }
     if msys_converted_path(&remote) {
         eprintln!("error: --remote looks like a Windows path rewritten by Git Bash: {remote}");
@@ -574,7 +574,7 @@ fn backup(
         }
     };
 
-    // 断点清单放 ~/.aether/backups/<job>.json（AETHER_HOME 可覆盖），
+    // 断点清单放 ~/.stratic/backups/<job>.json（STRATIC_HOME 可覆盖），
     // 绝不放进被备份的目录树；任务身份由站点 + 远程目录 + 本地绝对路径决定。
     let local_abs = std::path::absolute(&local).unwrap_or_else(|_| local.clone());
     let local_key = local_abs.to_string_lossy().into_owned();
@@ -606,25 +606,25 @@ fn backup(
     }
 
     if !as_json {
-        println!("[aether] backup  {}", local.display());
+        println!("[stratic] backup  {}", local.display());
         println!(
-            "[aether] files   {} ({}, {total} bytes)",
+            "[stratic] files   {} ({}, {total} bytes)",
             planned.len(),
             human_size(total)
         );
-        println!("[aether] target  {}", alist::normalize_remote_dir(&remote));
+        println!("[stratic] target  {}", alist::normalize_remote_dir(&remote));
         println!(
-            "[aether] policy  {}",
+            "[stratic] policy  {}",
             format!("{policy:?}").to_ascii_lowercase()
         );
-        println!("[aether] uploading to {alist_url}/api/fs/put ...");
+        println!("[stratic] uploading to {alist_url}/api/fs/put ...");
         println!(
-            "[aether] token   {}",
+            "[stratic] token   {}",
             if token.is_empty() { "none" } else { "set" }
         );
         if let Some(store) = checkpoint.as_ref() {
             println!(
-                "[aether] resume  {} ({} completed, {})",
+                "[stratic] resume  {} ({} completed, {})",
                 store.path().display(),
                 store.len(),
                 if reset_resume { "reset" } else { "enabled" }
@@ -648,7 +648,7 @@ fn backup(
                 (done.saturating_mul(100) / total).min(100)
             };
             if show_progress && last != Some(percent) && percent < 100 {
-                eprintln!("[aether] {percent}%  {}/{}", human_size(done), human_size(total));
+                eprintln!("[stratic] {percent}%  {}/{}", human_size(done), human_size(total));
                 last = Some(percent);
             }
             thread::sleep(Duration::from_millis(120));
@@ -696,7 +696,7 @@ fn backup(
             Outcome::Skipped => "skipped",
             Outcome::Failed => "failed",
         };
-        println!("[aether] {label} {}", entry.remote);
+        println!("[stratic] {label} {}", entry.remote);
         if !entry.detail.is_empty() {
             if entry.outcome == Outcome::Failed {
                 eprintln!("           {}", entry.detail);
@@ -706,10 +706,10 @@ fn backup(
         }
     }
     let (uploaded, skipped, failed) = report.counts();
-    println!("[aether] done: {uploaded} uploaded, {skipped} skipped, {failed} failed");
+    println!("[stratic] done: {uploaded} uploaded, {skipped} skipped, {failed} failed");
     if report.resumed > 0 {
         println!(
-            "[aether]          ({} restored from checkpoint, no network request)",
+            "[stratic]          ({} restored from checkpoint, no network request)",
             report.resumed
         );
     }
@@ -726,7 +726,7 @@ struct StatusEnvelope {
 fn render_status(state: &State, running: bool, state_path: &std::path::Path) -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "Aether: {}\n",
+        "Stratic: {}\n",
         if running {
             "RUNNING"
         } else {
@@ -825,7 +825,7 @@ fn watch_status(interval: Duration) -> i32 {
             }
             None => (
                 format!(
-                    "Aether: NOT RUNNING (no state file at {})\n",
+                    "Stratic: NOT RUNNING (no state file at {})\n",
                     store.path().display()
                 ),
                 false,
@@ -872,7 +872,7 @@ fn status(as_json: bool, watch: bool, interval_text: String) -> i32 {
             println!("null");
         } else {
             println!(
-                "Aether: NOT RUNNING (no state file at {})",
+                "Stratic: NOT RUNNING (no state file at {})",
                 store.path().display()
             );
         }
