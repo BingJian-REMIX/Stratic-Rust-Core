@@ -1,7 +1,7 @@
 use chrono::{TimeZone, Utc};
-use clap::ValueEnum;
 use std::fmt;
 use std::path::PathBuf;
+use std::str::FromStr;
 use std::time::Duration;
 
 pub const COMMIT_MESSAGE: &str = "Stratic Auto-Sync";
@@ -13,8 +13,7 @@ pub const QUIET_WINDOW: Duration = Duration::from_secs(2);
 /// Minimum gap between two `never` reminders.
 pub const REMINDER_THROTTLE: Duration = Duration::from_secs(10);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-#[value(rename_all = "lowercase")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Strategy {
     Immediate,
     Delay,
@@ -44,6 +43,15 @@ impl Strategy {
 impl fmt::Display for Strategy {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for Strategy {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        Strategy::parse(text)
+            .ok_or_else(|| format!("invalid strategy `{text}`: expected immediate | delay | never"))
     }
 }
 
