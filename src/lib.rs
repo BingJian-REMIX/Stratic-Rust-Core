@@ -5,6 +5,7 @@ pub mod engine;
 pub mod filter;
 pub mod git;
 pub mod options;
+pub mod protocol;
 pub mod resume;
 pub mod state;
 pub mod watcher;

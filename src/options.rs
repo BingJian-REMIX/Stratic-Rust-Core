@@ -102,7 +102,12 @@ impl Options {
     /// 变量：`{repo}` 目录名、`{date}` YYYY-MM-DD、`{time}` HH:MM:SS、
     /// `{iso}` 完整时间戳、`{timestamp}` Unix 秒。`secs` 通常传 `state::now()`。
     pub fn render_commit_message(&self, secs: u64) -> String {
-        let repo = self.name();
+        self.render_commit_message_for(secs, &self.name())
+    }
+
+    /// 同 [`render_commit_message`]，但由调用方显式给出 `{repo}` 的值
+    /// （协议动作使用仓库配置名，而非目录名）。
+    pub fn render_commit_message_for(&self, secs: u64, repo: &str) -> String {
         let dt = Utc.timestamp_opt(secs as i64, 0).single();
         let (date, time, iso) = match dt {
             Some(dt) => (
@@ -113,7 +118,7 @@ impl Options {
             None => (String::new(), String::new(), String::new()),
         };
         self.commit_message
-            .replace("{repo}", &repo)
+            .replace("{repo}", repo)
             .replace("{date}", &date)
             .replace("{time}", &time)
             .replace("{iso}", &iso)

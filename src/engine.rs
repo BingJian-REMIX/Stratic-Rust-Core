@@ -12,6 +12,10 @@ use std::time::{Duration, Instant};
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const POLL_SLICE: Duration = Duration::from_millis(200);
 
+/// 变更通知回调：`(仓库短名, 相对仓库根的新增/修改路径列表)`。
+/// CLI 在启用 `--protocol` 时接上，用 `stratic.notifyChange` 事件推送对端。
+pub type ChangeHook = Arc<dyn Fn(&str, &[String]) + Send + Sync>;
+
 /// Strategy state machine: coalesces a burst of file events into one sync.
 ///
 /// 一个 `Engine` 只负责一个仓库：多仓库时由 `main` 每个仓库起一个实例，
@@ -26,6 +30,7 @@ pub struct Engine {
     /// 日志前缀：仓库目录名，多仓并行时用来分辨输出来自谁。
     label: String,
     last_reminder: Mutex<Instant>,
+    change_hook: Option<ChangeHook>,
 }
 
 impl Engine {
@@ -45,7 +50,13 @@ impl Engine {
             slot,
             label,
             last_reminder: Mutex::new(Instant::now() - REMINDER_THROTTLE),
+            change_hook: None,
         }
+    }
+
+    /// 注册变更回调（在引擎线程里同步调用，必须快速返回）。
+    pub fn set_change_hook(&mut self, hook: ChangeHook) {
+        self.change_hook = Some(hook);
     }
 
     pub fn shared(&self) -> Arc<SharedState> {
@@ -77,9 +88,11 @@ impl Engine {
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => break,
             };
-            let mut count = self.handle(first);
-            count += self.drain();
+            let mut paths = Vec::new();
+            let mut count = self.handle(first, &mut paths);
+            count += self.drain(&mut paths);
             self.register(count);
+            self.emit_changes(&paths);
 
             if self.opts.strategy == Strategy::Never {
                 self.remind();
@@ -125,9 +138,11 @@ impl Engine {
             }
             match self.watcher.events.recv_timeout(remaining) {
                 Ok(event) => {
-                    let mut count = self.handle(event);
-                    count += self.drain();
+                    let mut paths = Vec::new();
+                    let mut count = self.handle(event, &mut paths);
+                    count += self.drain(&mut paths);
                     self.register(count);
+                    self.emit_changes(&paths);
                     *deadline = Instant::now() + window;
                     self.publish(states::COUNTDOWN, now() + window.as_secs());
                 }
@@ -137,21 +152,37 @@ impl Engine {
         }
     }
 
-    fn drain(&self) -> u64 {
+    fn drain(&self, paths: &mut Vec<String>) -> u64 {
         let mut count = 0;
         while let Ok(event) = self.watcher.events.try_recv() {
-            count += self.handle(event);
+            count += self.handle(event, paths);
         }
         count
     }
 
-    fn handle(&self, event: WatchEvent) -> u64 {
+    fn handle(&self, event: WatchEvent, paths: &mut Vec<String>) -> u64 {
         match event {
-            WatchEvent::Changed(_) => 1,
+            WatchEvent::Changed(path) => {
+                let relative = path.strip_prefix(self.git.workdir()).unwrap_or(&path);
+                let text = relative.to_string_lossy().replace('\\', "/");
+                if !text.is_empty() && !paths.iter().any(|item| item == &text) {
+                    paths.push(text);
+                }
+                1
+            }
             WatchEvent::Error(message) => {
                 self.log(&format!("warning: watcher error: {message}; treating as a change"));
                 1
             }
+        }
+    }
+
+    fn emit_changes(&self, paths: &[String]) {
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(hook) = &self.change_hook {
+            hook(&self.label, paths);
         }
     }
 
